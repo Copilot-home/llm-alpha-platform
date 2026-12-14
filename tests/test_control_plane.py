@@ -1,5 +1,6 @@
 import os
 import tempfile
+from contextlib import asynccontextmanager
 
 import pytest
 from fastapi.testclient import TestClient
@@ -256,3 +257,163 @@ def test_observability_and_cost_status(client):
     )
     assert cost.status_code == 200
     assert cost.json()["verified"] is False
+
+
+def test_inference_gateway_auth_and_responses_stream(client, monkeypatch):
+    import importlib
+
+    platform = importlib.import_module("llm_alpha_platform.app")
+    monkeypatch.setenv("LLM_ALPHA_GATEWAY_KEY", "gateway-test-key")
+    monkeypatch.setenv(
+        "FOUNDRY_PROJECT_ENDPOINT", "https://foundry.example/api/projects/test"
+    )
+
+    class FakeEvent:
+        type = "response.output_text.delta"
+
+        def model_dump_json(self):
+            return '{"type":"response.output_text.delta","delta":"hello"}'
+
+    class FakeResponse:
+        def model_dump(self, mode):
+            return {"id": "response-test", "output_text": "hello"}
+
+    class FakeResponses:
+        def __init__(self):
+            self.calls = []
+
+        async def create(self, **kwargs):
+            self.calls.append(kwargs)
+            if kwargs["stream"]:
+
+                async def events():
+                    yield FakeEvent()
+
+                return events()
+            return FakeResponse()
+
+    class FakeClient:
+        def __init__(self):
+            self.responses = FakeResponses()
+
+    fake_client = FakeClient()
+
+    @asynccontextmanager
+    async def openai_client(_provider):
+        yield fake_client
+
+    monkeypatch.setattr(platform, "gateway_openai_client", openai_client)
+
+    assert client.get("/v1/models").status_code == 401
+    headers = {"Authorization": "Bearer gateway-test-key"}
+    nonstream = client.post(
+        "/v1/responses",
+        headers=headers,
+        json={"model": "azure:gpt-5-4", "input": "hello", "store": False},
+    )
+    assert nonstream.status_code == 200
+    assert nonstream.json()["id"] == "response-test"
+    assert fake_client.responses.calls[0]["stream"] is False
+
+    response = client.post(
+        "/v1/responses",
+        headers=headers,
+        json={
+            "model": "azure:gpt-5-4",
+            "input": "hello",
+            "store": False,
+            "stream": True,
+        },
+    )
+    assert response.status_code == 200
+    assert "event: response.output_text.delta" in response.text
+    assert (
+        'data: {"type":"response.output_text.delta","delta":"hello"}' in response.text
+    )
+    assert "data: [DONE]" in response.text
+    assert fake_client.responses.calls[1]["model"] == "gpt-5-4"
+
+    stored = client.post(
+        "/v1/responses",
+        headers=headers,
+        json={"model": "azure:gpt-5-4", "input": "hello", "store": True},
+    )
+    assert stored.status_code == 400
+
+
+def test_inference_gateway_embeddings_requires_registered_capability(
+    client, monkeypatch
+):
+    import importlib
+
+    platform = importlib.import_module("llm_alpha_platform.app")
+    monkeypatch.setenv("LLM_ALPHA_GATEWAY_KEY", "gateway-test-key")
+    assert (
+        client.post(
+            "/api/providers",
+            json={
+                "id": "embedding-provider",
+                "name": "Embedding provider",
+                "kind": "openai-compatible",
+                "base_url": "http://embedding-provider.invalid/v1",
+                "metadata": {"auth_mode": "none"},
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/models",
+            json={
+                "id": "embedding:test",
+                "name": "embedding-test",
+                "provider_id": "embedding-provider",
+                "capabilities": ["embeddings"],
+                "metadata": {"model": "embedding-upstream"},
+            },
+        ).status_code
+        == 200
+    )
+
+    class FakeEmbeddings:
+        def __init__(self):
+            self.calls = []
+
+        async def create(self, **kwargs):
+            self.calls.append(kwargs)
+            return type(
+                "EmbeddingResponse",
+                (),
+                {
+                    "model_dump": lambda self, mode: {
+                        "data": [{"embedding": [0.1, 0.2]}]
+                    }
+                },
+            )()
+
+    class FakeClient:
+        def __init__(self):
+            self.embeddings = FakeEmbeddings()
+
+    fake_client = FakeClient()
+
+    @asynccontextmanager
+    async def openai_client(_provider):
+        yield fake_client
+
+    monkeypatch.setattr(platform, "gateway_openai_client", openai_client)
+    response = client.post(
+        "/v1/embeddings",
+        headers={"Authorization": "Bearer gateway-test-key"},
+        json={"model": "embedding-test", "input": "hello"},
+    )
+    assert response.status_code == 200
+    assert response.json()["data"][0]["embedding"] == [0.1, 0.2]
+    assert fake_client.embeddings.calls[0]["model"] == "embedding-upstream"
+
+    unsupported = client.post(
+        "/v1/embeddings",
+        headers={"Authorization": "Bearer gateway-test-key"},
+        json={"model": "azure:gpt-5-4", "input": "hello"},
+    )
+    assert unsupported.status_code == 409

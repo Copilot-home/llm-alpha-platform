@@ -1,19 +1,26 @@
+import hmac
 import json
 import os
 import time
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import httpx
+from azure.core.exceptions import AzureError
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from openai import APIError, AsyncOpenAI
 
 from .models import (
     AgentCreate,
     ChatRequest,
     EntitlementCreate,
+    GatewayEmbeddingsRequest,
+    GatewayResponsesRequest,
     KnowledgeDocumentCreate,
     MCPExecuteRequest,
     ModelCreate,
@@ -114,7 +121,7 @@ async def seed_defaults():
                     "azure:gpt-5-4",
                     "gpt-5.4",
                     "azure-foundry",
-                    json.dumps(["chat", "streaming", "tool_calling"]),
+                    json.dumps(["chat", "responses", "streaming", "tool_calling"]),
                     128000,
                     1,
                     "historically_verified",
@@ -129,7 +136,7 @@ async def seed_defaults():
                     "azure:phi-4",
                     "Phi-4",
                     "azure-foundry",
-                    json.dumps(["chat", "streaming"]),
+                    json.dumps(["chat", "responses", "streaming"]),
                     128000,
                     1,
                     "historically_verified",
@@ -169,6 +176,48 @@ app = FastAPI(title="LLM_ALPHA Control Plane", version="0.1.0", lifespan=lifespa
 
 @app.middleware("http")
 async def operator_api_auth(request: Request, call_next):
+    gateway_key = os.environ.get("LLM_ALPHA_GATEWAY_KEY")
+    if request.url.path.startswith("/v1/"):
+        if not gateway_key:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "message": "LLM_ALPHA inference gateway is not configured",
+                        "type": "server_error",
+                        "code": "gateway_not_configured",
+                    }
+                },
+            )
+        scheme, separator, supplied_key = request.headers.get(
+            "authorization", ""
+        ).partition(" ")
+        if (
+            not separator
+            or scheme.lower() != "bearer"
+            or not hmac.compare_digest(supplied_key, gateway_key)
+        ):
+            evidence(
+                "auth.denied",
+                "http",
+                request.url.path,
+                "denied",
+                {
+                    "method": request.method,
+                    "client": request.client.host if request.client else None,
+                },
+            )
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "error": {
+                        "message": "Invalid or missing inference gateway API key",
+                        "type": "authentication_error",
+                        "code": "invalid_api_key",
+                    }
+                },
+            )
+
     operator_key = os.environ.get("LLM_ALPHA_OPERATOR_KEY")
     if operator_key and request.url.path.startswith("/api/"):
         supplied_key = request.headers.get("x-llm-alpha-key")
@@ -539,6 +588,17 @@ def route_model(payload: RouteRequest):
     candidates = [
         row for row in rows if row["provider_status"] not in ("unreachable", "degraded")
     ]
+    required_capability = {
+        "chat": "chat",
+        "responses": "responses",
+        "embeddings": "embeddings",
+    }.get(payload.task)
+    if required_capability:
+        candidates = [
+            row
+            for row in candidates
+            if required_capability in json.loads(row["capabilities"] or "[]")
+        ]
     if payload.model_id:
         candidates = [row for row in candidates if row["id"] == payload.model_id]
     if payload.provider_id:
@@ -566,6 +626,279 @@ def route_model(payload: RouteRequest):
         "provider_id": selected["provider_id"],
         "reason": "eligible and configured",
     }
+
+
+def gateway_target(model_name: str, task: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    with store.connect() as connection:
+        rows = connection.execute(
+            "SELECT m.*,p.kind,p.base_url,p.enabled AS provider_enabled,"
+            "p.status AS provider_status,p.metadata AS provider_metadata "
+            "FROM models m JOIN providers p ON p.id=m.provider_id "
+            "WHERE m.enabled=1 AND p.enabled=1"
+        ).fetchall()
+
+    matches = []
+    for row in rows:
+        metadata = json.loads(row["metadata"] or "{}")
+        aliases = {
+            row["id"],
+            row["name"],
+            metadata.get("deployment"),
+            metadata.get("model"),
+        }
+        if model_name in aliases:
+            matches.append(row)
+
+    if not matches:
+        raise HTTPException(404, "Model is not registered or enabled")
+    if len(matches) > 1:
+        raise HTTPException(409, "Model name is ambiguous; use its registry ID")
+
+    row = matches[0]
+    capabilities = set(json.loads(row["capabilities"] or "[]"))
+    required_capability = {"responses": "responses", "embeddings": "embeddings"}[task]
+    if required_capability not in capabilities:
+        raise HTTPException(409, f"Registered model does not support {task}")
+    if row["provider_status"] in ("unreachable", "degraded"):
+        raise HTTPException(503, "Registered model provider is unavailable")
+
+    route_model(RouteRequest(model_id=row["id"], task=task))
+    model = dict(row)
+    model["metadata"] = json.loads(model["metadata"] or "{}")
+    provider = {
+        "kind": row["kind"],
+        "base_url": row["base_url"],
+        "metadata": json.loads(row["provider_metadata"] or "{}"),
+    }
+    return model, provider
+
+
+@asynccontextmanager
+async def gateway_openai_client(provider: dict[str, Any]) -> AsyncIterator[AsyncOpenAI]:
+    if provider["kind"] == "azure-foundry":
+        from azure.ai.projects.aio import AIProjectClient
+        from azure.identity.aio import DefaultAzureCredential, ManagedIdentityCredential
+
+        endpoint = provider["metadata"].get("project_endpoint") or os.environ.get(
+            "FOUNDRY_PROJECT_ENDPOINT"
+        )
+        if not endpoint:
+            raise HTTPException(
+                503, "FOUNDRY_PROJECT_ENDPOINT is required for Foundry model routing"
+            )
+
+        auth_mode = os.environ.get("LLM_ALPHA_AZURE_AUTH_MODE", "default")
+        if auth_mode == "managed_identity":
+            client_id = os.environ.get("AZURE_CLIENT_ID")
+            credential = (
+                ManagedIdentityCredential(client_id=client_id)
+                if client_id
+                else ManagedIdentityCredential()
+            )
+        elif auth_mode == "default":
+            credential = DefaultAzureCredential()
+        else:
+            raise HTTPException(
+                503, "LLM_ALPHA_AZURE_AUTH_MODE must be default or managed_identity"
+            )
+
+        project_client = AIProjectClient(endpoint=endpoint, credential=credential)
+        try:
+            openai_client = project_client.get_openai_client()
+            try:
+                yield openai_client
+            finally:
+                await openai_client.close()
+        finally:
+            await project_client.close()
+            await credential.close()
+        return
+
+    if provider["kind"] not in {"openai-compatible", "openai"}:
+        raise HTTPException(
+            501, "Provider does not support the OpenAI inference gateway"
+        )
+    if not provider["base_url"]:
+        raise HTTPException(503, "Provider base_url is not configured")
+
+    api_key_env = provider["metadata"].get("api_key_env")
+    if api_key_env:
+        api_key = os.environ.get(api_key_env)
+        if not api_key:
+            raise HTTPException(
+                503, f"Provider API key environment variable {api_key_env} is not set"
+            )
+    elif provider["metadata"].get("auth_mode") == "none":
+        api_key = "no-key-required"
+    else:
+        raise HTTPException(
+            503, "Configure provider metadata.api_key_env or auth_mode='none'"
+        )
+
+    async with AsyncOpenAI(
+        base_url=provider["base_url"], api_key=api_key
+    ) as openai_client:
+        yield openai_client
+
+
+def gateway_model_name(model: dict[str, Any]) -> str:
+    metadata = model["metadata"]
+    return metadata.get("deployment") or metadata.get("model") or model["name"]
+
+
+def gateway_provider_error(
+    action: str, model: dict[str, Any], error: Exception
+) -> None:
+    evidence(
+        action,
+        "model",
+        model["id"],
+        "failure",
+        {"provider_id": model["provider_id"], "error": type(error).__name__},
+    )
+
+
+def validate_gateway_provider(provider: dict[str, Any]) -> None:
+    if provider["kind"] == "azure-foundry":
+        if not (
+            provider["metadata"].get("project_endpoint")
+            or os.environ.get("FOUNDRY_PROJECT_ENDPOINT")
+        ):
+            raise HTTPException(
+                503, "FOUNDRY_PROJECT_ENDPOINT is required for Foundry model routing"
+            )
+        if os.environ.get("LLM_ALPHA_AZURE_AUTH_MODE", "default") not in {
+            "default",
+            "managed_identity",
+        }:
+            raise HTTPException(
+                503, "LLM_ALPHA_AZURE_AUTH_MODE must be default or managed_identity"
+            )
+        return
+
+    if provider["kind"] not in {"openai-compatible", "openai"}:
+        raise HTTPException(
+            501, "Provider does not support the OpenAI inference gateway"
+        )
+    if not provider["base_url"]:
+        raise HTTPException(503, "Provider base_url is not configured")
+    api_key_env = provider["metadata"].get("api_key_env")
+    if api_key_env and not os.environ.get(api_key_env):
+        raise HTTPException(
+            503, f"Provider API key environment variable {api_key_env} is not set"
+        )
+    if not api_key_env and provider["metadata"].get("auth_mode") != "none":
+        raise HTTPException(
+            503, "Configure provider metadata.api_key_env or auth_mode='none'"
+        )
+
+
+@app.get("/v1/models")
+def gateway_models():
+    with store.connect() as connection:
+        rows = connection.execute(
+            "SELECT m.id FROM models m JOIN providers p ON p.id=m.provider_id "
+            "WHERE m.enabled=1 AND p.enabled=1 ORDER BY m.id"
+        ).fetchall()
+    return {
+        "object": "list",
+        "data": [
+            {"id": row["id"], "object": "model", "created": 0, "owned_by": "llm-alpha"}
+            for row in rows
+        ],
+    }
+
+
+@app.post("/v1/responses")
+async def gateway_responses(payload: GatewayResponsesRequest):
+    if payload.store:
+        raise HTTPException(400, "The LLM_ALPHA gateway requires store=false")
+    model, provider = gateway_target(payload.model, "responses")
+    validate_gateway_provider(provider)
+    capabilities = set(json.loads(model["capabilities"] or "[]"))
+    if payload.stream and "streaming" not in capabilities:
+        raise HTTPException(409, "Registered model does not support streaming")
+    if payload.tools and "tool_calling" not in capabilities:
+        raise HTTPException(409, "Registered model does not support tool calling")
+
+    request_body = payload.model_dump(mode="json", exclude_none=True)
+    request_body["model"] = gateway_model_name(model)
+
+    if payload.stream:
+
+        async def event_stream():
+            try:
+                async with gateway_openai_client(provider) as openai_client:
+                    stream = await openai_client.responses.create(**request_body)
+                    async for event in stream:
+                        yield f"event: {event.type}\ndata: {event.model_dump_json()}\n\n"
+                yield "data: [DONE]\n\n"
+                evidence(
+                    "gateway.responses",
+                    "model",
+                    model["id"],
+                    "success",
+                    {"provider_id": model["provider_id"], "stream": True},
+                )
+            except (APIError, AzureError, httpx.HTTPError) as exc:
+                gateway_provider_error("gateway.responses", model, exc)
+                error = json.dumps(
+                    {
+                        "type": "error",
+                        "error": {
+                            "message": "Model provider request failed",
+                            "type": type(exc).__name__,
+                        },
+                    }
+                )
+                yield f"event: error\ndata: {error}\n\n"
+                yield "data: [DONE]\n\n"
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+    try:
+        async with gateway_openai_client(provider) as openai_client:
+            response = await openai_client.responses.create(**request_body)
+    except (APIError, AzureError, httpx.HTTPError) as exc:
+        gateway_provider_error("gateway.responses", model, exc)
+        raise HTTPException(
+            502, f"Model provider request failed: {type(exc).__name__}"
+        ) from exc
+
+    evidence(
+        "gateway.responses",
+        "model",
+        model["id"],
+        "success",
+        {"provider_id": model["provider_id"], "stream": False},
+    )
+    return response.model_dump(mode="json")
+
+
+@app.post("/v1/embeddings")
+async def gateway_embeddings(payload: GatewayEmbeddingsRequest):
+    model, provider = gateway_target(payload.model, "embeddings")
+    validate_gateway_provider(provider)
+    request_body = payload.model_dump(mode="json", exclude_none=True)
+    request_body["model"] = gateway_model_name(model)
+
+    try:
+        async with gateway_openai_client(provider) as openai_client:
+            response = await openai_client.embeddings.create(**request_body)
+    except (APIError, AzureError, httpx.HTTPError) as exc:
+        gateway_provider_error("gateway.embeddings", model, exc)
+        raise HTTPException(
+            502, f"Model provider request failed: {type(exc).__name__}"
+        ) from exc
+
+    evidence(
+        "gateway.embeddings",
+        "model",
+        model["id"],
+        "success",
+        {"provider_id": model["provider_id"]},
+    )
+    return response.model_dump(mode="json")
 
 
 @app.post("/api/chat")

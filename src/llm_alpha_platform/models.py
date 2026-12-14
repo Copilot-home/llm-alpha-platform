@@ -1,4 +1,6 @@
-from pydantic import BaseModel, Field
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ProviderCreate(BaseModel):
@@ -73,6 +75,27 @@ class ChatRequest(BaseModel):
     message: str
     model_id: str | None = None
     session_id: str = "llm-alpha-default"
+
+
+class GatewayResponsesRequest(BaseModel):
+    model: str
+    input: str | list[Any]
+    stream: bool = False
+    store: bool = False
+    max_output_tokens: int | None = None
+    temperature: float | None = None
+    tools: list[dict[str, Any]] | None = None
+    reasoning: dict[str, Any] | None = None
+    model_config = ConfigDict(extra="allow")
+
+
+class GatewayEmbeddingsRequest(BaseModel):
+    model: str
+    input: str | list[str] | list[int] | list[list[int]]
+    dimensions: int | None = None
+    encoding_format: str | None = None
+    user: str | None = None
+    model_config = ConfigDict(extra="allow")
 
 
 class ToolApproval(BaseModel):
