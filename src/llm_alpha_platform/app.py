@@ -13,14 +13,17 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from .models import (
     AgentCreate,
     ChatRequest,
+    EntitlementCreate,
     KnowledgeDocumentCreate,
     MCPExecuteRequest,
     ModelCreate,
     ProviderCreate,
     RouteRequest,
     SessionCreate,
+    TenantCreate,
     ToolApproval,
     ToolCreate,
+    UsageCreate,
 )
 from .store import Store
 
@@ -61,6 +64,28 @@ def evidence(
 
 async def seed_defaults():
     now = utcnow()
+    appinsights_connection = os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING")
+    if appinsights_connection:
+        try:
+            from azure.monitor.opentelemetry import configure_azure_monitor
+
+            configure_azure_monitor(connection_string=appinsights_connection)
+        except (ImportError, RuntimeError, ValueError) as exc:
+            evidence(
+                "observability.configure",
+                "platform",
+                "llm-alpha",
+                "failure",
+                {"error": type(exc).__name__},
+            )
+        else:
+            evidence(
+                "observability.configure",
+                "platform",
+                "llm-alpha",
+                "success",
+                {"exporter": "azure-monitor"},
+            )
     with store.connect() as connection:
         if not connection.execute("SELECT 1 FROM providers LIMIT 1").fetchone():
             connection.execute(
@@ -162,6 +187,33 @@ async def operator_api_auth(request: Request, call_next):
                 status_code=401,
                 content={"detail": "Operator API key required"},
             )
+        role = request.headers.get("x-llm-alpha-role", "operator")
+        if role not in {"operator", "auditor", "reader"}:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Unknown LLM_ALPHA role"},
+            )
+        read_only_post_paths = {
+            "/api/route",
+            "/api/cost/estimate",
+            "/api/knowledge/postgres/health",
+        }
+        if (
+            role == "reader"
+            and request.method not in {"GET", "HEAD"}
+            and request.url.path not in read_only_post_paths
+        ):
+            evidence(
+                "auth.denied",
+                "http",
+                request.url.path,
+                "denied",
+                {"method": request.method, "role": role},
+            )
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Reader role is read-only"},
+            )
     return await call_next(request)
 
 
@@ -179,6 +231,93 @@ def health():
         "models": model_count,
         "agents": agent_count,
     }
+
+
+@app.get("/api/metrics")
+def metrics():
+    with store.connect() as connection:
+        provider_status = [
+            row_dict(row)
+            for row in connection.execute(
+                "SELECT status,COUNT(*) AS count FROM providers GROUP BY status"
+            )
+        ]
+        evidence_result = [
+            row_dict(row)
+            for row in connection.execute(
+                "SELECT result,COUNT(*) AS count FROM evidence GROUP BY result"
+            )
+        ]
+        totals = {
+            "providers": connection.execute(
+                "SELECT COUNT(*) FROM providers"
+            ).fetchone()[0],
+            "models": connection.execute("SELECT COUNT(*) FROM models").fetchone()[0],
+            "agents": connection.execute("SELECT COUNT(*) FROM agents").fetchone()[0],
+            "tools": connection.execute("SELECT COUNT(*) FROM tools").fetchone()[0],
+            "sessions": connection.execute("SELECT COUNT(*) FROM sessions").fetchone()[
+                0
+            ],
+            "documents": connection.execute(
+                "SELECT COUNT(*) FROM knowledge_documents"
+            ).fetchone()[0],
+            "evidence": connection.execute("SELECT COUNT(*) FROM evidence").fetchone()[
+                0
+            ],
+            "releases": connection.execute("SELECT COUNT(*) FROM releases").fetchone()[
+                0
+            ],
+        }
+    evidence("metrics.read", "platform", "llm-alpha", "success", totals)
+    return {
+        "totals": totals,
+        "provider_status": provider_status,
+        "evidence_result": evidence_result,
+    }
+
+
+@app.get("/api/observability")
+def observability_status():
+    connection_string = os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING")
+    return {
+        "azure_monitor_configured": bool(connection_string),
+        "verified": False,
+        "status": "configured" if connection_string else "not_configured",
+    }
+
+
+@app.post("/api/cost/estimate")
+def cost_estimate(model_id: str, input_tokens: int = 0, output_tokens: int = 0):
+    input_tokens = max(0, input_tokens)
+    output_tokens = max(0, output_tokens)
+    with store.connect() as connection:
+        model = connection.execute(
+            "SELECT * FROM models WHERE id=?", (model_id,)
+        ).fetchone()
+    if not model:
+        raise HTTPException(404, "Model not found")
+    cost_per_1k = json.loads(model["cost_per_1k"] or "{}")
+    input_rate = float(cost_per_1k.get("input", 0))
+    output_rate = float(cost_per_1k.get("output", 0))
+    estimate = {
+        "model_id": model_id,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "estimated_cost": round(
+            (input_tokens / 1000) * input_rate + (output_tokens / 1000) * output_rate,
+            6,
+        ),
+        "currency": cost_per_1k.get("currency", "configured_currency"),
+        "verified": bool(cost_per_1k),
+    }
+    evidence(
+        "cost.estimate",
+        "model",
+        model_id,
+        "success",
+        {"verified": estimate["verified"], "tokens": input_tokens + output_tokens},
+    )
+    return estimate
 
 
 @app.get("/api/knowledge/backends")
@@ -708,6 +847,123 @@ def list_sessions():
             row_dict(row)
             for row in connection.execute(
                 "SELECT * FROM sessions ORDER BY updated_at DESC"
+            )
+        ]
+
+
+@app.post("/api/tenants")
+def create_tenant(payload: TenantCreate):
+    now = utcnow()
+    with store.connect() as connection:
+        connection.execute(
+            "INSERT INTO tenants(id,name,status,metadata,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+            (
+                payload.id,
+                payload.name,
+                "active",
+                json.dumps(payload.metadata),
+                now,
+                now,
+            ),
+        )
+    evidence("tenant.register", "tenant", payload.id, "success", {})
+    return {"id": payload.id, "status": "active"}
+
+
+@app.get("/api/tenants")
+def list_tenants():
+    with store.connect() as connection:
+        return [
+            row_dict(row)
+            for row in connection.execute("SELECT * FROM tenants ORDER BY name")
+        ]
+
+
+@app.post("/api/entitlements")
+def create_entitlement(payload: EntitlementCreate):
+    now = utcnow()
+    with store.connect() as connection:
+        if not connection.execute(
+            "SELECT 1 FROM tenants WHERE id=?", (payload.tenant_id,)
+        ).fetchone():
+            raise HTTPException(404, "Tenant not found")
+        connection.execute(
+            "INSERT INTO entitlements(id,tenant_id,sku,status,metadata,created_at,expires_at) VALUES(?,?,?,?,?,?,?)",
+            (
+                payload.id,
+                payload.tenant_id,
+                payload.sku,
+                "active",
+                json.dumps(payload.metadata),
+                now,
+                payload.expires_at,
+            ),
+        )
+    evidence(
+        "entitlement.register",
+        "entitlement",
+        payload.id,
+        "success",
+        {"tenant_id": payload.tenant_id, "sku": payload.sku},
+    )
+    return {"id": payload.id, "status": "active"}
+
+
+@app.get("/api/entitlements")
+def list_entitlements():
+    with store.connect() as connection:
+        return [
+            row_dict(row)
+            for row in connection.execute(
+                "SELECT * FROM entitlements ORDER BY created_at DESC"
+            )
+        ]
+
+
+@app.post("/api/usage")
+def record_usage(payload: UsageCreate):
+    now = utcnow()
+    with store.connect() as connection:
+        if (
+            payload.tenant_id
+            and not connection.execute(
+                "SELECT 1 FROM tenants WHERE id=?", (payload.tenant_id,)
+            ).fetchone()
+        ):
+            raise HTTPException(404, "Tenant not found")
+        connection.execute(
+            "INSERT INTO usage_records(id,tenant_id,component_type,component_id,units,metadata,created_at) VALUES(?,?,?,?,?,?,?)",
+            (
+                payload.id,
+                payload.tenant_id,
+                payload.component_type,
+                payload.component_id,
+                payload.units,
+                json.dumps(payload.metadata),
+                now,
+            ),
+        )
+    evidence(
+        "usage.record",
+        "usage",
+        payload.id,
+        "success",
+        {
+            "tenant_id": payload.tenant_id,
+            "component_type": payload.component_type,
+            "units": payload.units,
+        },
+    )
+    return {"id": payload.id, "status": "recorded"}
+
+
+@app.get("/api/usage")
+def list_usage():
+    with store.connect() as connection:
+        return [
+            row_dict(row)
+            for row in connection.execute(
+                "SELECT * FROM usage_records ORDER BY created_at DESC"
             )
         ]
 

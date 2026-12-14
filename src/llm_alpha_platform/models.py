@@ -84,3 +84,26 @@ class ToolApproval(BaseModel):
 class MCPExecuteRequest(BaseModel):
     method: str = "tools/call"
     params: dict = Field(default_factory=dict)
+
+
+class TenantCreate(BaseModel):
+    id: str
+    name: str
+    metadata: dict = Field(default_factory=dict)
+
+
+class EntitlementCreate(BaseModel):
+    id: str
+    tenant_id: str
+    sku: str
+    metadata: dict = Field(default_factory=dict)
+    expires_at: str | None = None
+
+
+class UsageCreate(BaseModel):
+    id: str
+    tenant_id: str | None = None
+    component_type: str
+    component_id: str | None = None
+    units: float = 0
+    metadata: dict = Field(default_factory=dict)

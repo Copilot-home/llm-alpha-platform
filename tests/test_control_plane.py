@@ -172,3 +172,87 @@ def test_operator_key_auth(monkeypatch):
             },
         )
         assert allowed.status_code == 200
+        reader_denied = test_client.post(
+            "/api/providers",
+            headers={
+                "x-llm-alpha-key": "test-secret",
+                "x-llm-alpha-role": "reader",
+            },
+            json={
+                "id": "reader-denied",
+                "name": "Reader Denied",
+                "kind": "test",
+            },
+        )
+        assert reader_denied.status_code == 403
+        reader_route = test_client.post(
+            "/api/route",
+            headers={
+                "x-llm-alpha-key": "test-secret",
+                "x-llm-alpha-role": "reader",
+            },
+            json={"task": "chat"},
+        )
+        assert reader_route.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_exposes_read_only_tools():
+    from llm_alpha_platform.mcp_server import mcp
+
+    tools = await mcp.list_tools()
+    names = {tool.name for tool in tools}
+    assert {
+        "llm_alpha_health",
+        "llm_alpha_list_models",
+        "llm_alpha_list_agents",
+        "llm_alpha_route_model",
+        "llm_alpha_search_knowledge",
+    }.issubset(names)
+
+
+def test_tenant_entitlement_usage(client):
+    assert (
+        client.post(
+            "/api/tenants",
+            json={"id": "tenant-1", "name": "Alpha Tenant"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/entitlements",
+            json={"id": "ent-1", "tenant_id": "tenant-1", "sku": "pro"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/usage",
+            json={
+                "id": "usage-1",
+                "tenant_id": "tenant-1",
+                "component_type": "model",
+                "component_id": "azure:gpt-5-4",
+                "units": 100,
+            },
+        ).status_code
+        == 200
+    )
+    assert client.get("/api/metrics").status_code == 200
+
+
+def test_observability_and_cost_status(client):
+    observability = client.get("/api/observability")
+    assert observability.status_code == 200
+    assert observability.json()["status"] in {"not_configured", "configured"}
+    cost = client.post(
+        "/api/cost/estimate",
+        params={
+            "model_id": "azure:gpt-5-4",
+            "input_tokens": 1000,
+            "output_tokens": 500,
+        },
+    )
+    assert cost.status_code == 200
+    assert cost.json()["verified"] is False
