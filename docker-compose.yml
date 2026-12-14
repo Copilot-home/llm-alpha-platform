@@ -1,0 +1,9 @@
+services:
+  llm-alpha:
+    build: .
+    ports:
+      - "18080:8080"
+    volumes:
+      - llm-alpha-data:/data
+volumes:
+  llm-alpha-data:
