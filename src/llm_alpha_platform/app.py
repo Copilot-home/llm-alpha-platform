@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -6,17 +7,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from .models import (
     AgentCreate,
     ChatRequest,
     KnowledgeDocumentCreate,
+    MCPExecuteRequest,
     ModelCreate,
     ProviderCreate,
     RouteRequest,
     SessionCreate,
+    ToolApproval,
     ToolCreate,
 )
 from .store import Store
@@ -139,6 +142,29 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="LLM_ALPHA Control Plane", version="0.1.0", lifespan=lifespan)
 
 
+@app.middleware("http")
+async def operator_api_auth(request: Request, call_next):
+    operator_key = os.environ.get("LLM_ALPHA_OPERATOR_KEY")
+    if operator_key and request.url.path.startswith("/api/"):
+        supplied_key = request.headers.get("x-llm-alpha-key")
+        if supplied_key != operator_key:
+            evidence(
+                "auth.denied",
+                "http",
+                request.url.path,
+                "denied",
+                {
+                    "method": request.method,
+                    "client": request.client.host if request.client else None,
+                },
+            )
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Operator API key required"},
+            )
+    return await call_next(request)
+
+
 @app.get("/health")
 def health():
     with store.connect() as connection:
@@ -152,6 +178,91 @@ def health():
         "providers": provider_count,
         "models": model_count,
         "agents": agent_count,
+    }
+
+
+@app.get("/api/knowledge/backends")
+def knowledge_backends():
+    postgres_configured = bool(os.environ.get("LLM_ALPHA_POSTGRES_DSN"))
+    return {
+        "sqlite_fts": {"configured": True, "verified": True},
+        "postgresql_pgvector": {
+            "configured": postgres_configured,
+            "verified": False,
+        },
+    }
+
+
+@app.post("/api/knowledge/postgres/health")
+async def postgres_knowledge_health():
+    dsn = os.environ.get("LLM_ALPHA_POSTGRES_DSN")
+    if not dsn:
+        evidence(
+            "knowledge.postgres.health",
+            "knowledge_backend",
+            "postgresql",
+            "not_configured",
+            {},
+        )
+        return {
+            "configured": False,
+            "verified": False,
+            "status": "not_configured",
+        }
+    try:
+        import asyncpg
+    except ImportError as exc:
+        return {
+            "configured": True,
+            "verified": False,
+            "status": "adapter_unavailable",
+            "error": type(exc).__name__,
+        }
+    try:
+        connection = await asyncpg.connect(dsn=dsn, timeout=5)
+        try:
+            server_version = await connection.fetchval("SHOW server_version")
+            pgvector = await connection.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM pg_available_extensions WHERE name='vector')"
+            )
+            pgvector_installed = await connection.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='vector')"
+            )
+        finally:
+            await connection.close()
+    except (asyncpg.PostgresError, OSError) as exc:
+        evidence(
+            "knowledge.postgres.health",
+            "knowledge_backend",
+            "postgresql",
+            "unreachable",
+            {"error": type(exc).__name__},
+        )
+        return {
+            "configured": True,
+            "verified": False,
+            "status": "unreachable",
+            "error": type(exc).__name__,
+        }
+
+    evidence(
+        "knowledge.postgres.health",
+        "knowledge_backend",
+        "postgresql",
+        "success",
+        {
+            "server_version": server_version,
+            "pgvector_available": pgvector,
+            "pgvector_installed": pgvector_installed,
+        },
+    )
+    return {
+        "configured": True,
+        "verified": True,
+        "status": "healthy",
+        "server_version": server_version,
+        "pgvector_available": pgvector,
+        "pgvector_installed": pgvector_installed,
     }
 
 
@@ -480,6 +591,89 @@ def list_tools():
             row_dict(row)
             for row in connection.execute("SELECT * FROM tools ORDER BY name")
         ]
+
+
+@app.post("/api/tools/{tool_id}/approval")
+def approve_tool(tool_id: str, payload: ToolApproval):
+    with store.connect() as connection:
+        tool = connection.execute(
+            "SELECT * FROM tools WHERE id=?", (tool_id,)
+        ).fetchone()
+        if not tool:
+            raise HTTPException(404, "Tool not found")
+        metadata = json.loads(tool["metadata"] or "{}")
+        metadata["approval"] = {
+            "approved": payload.approved,
+            "approver": payload.approver,
+            "reason": payload.reason,
+            "at": utcnow(),
+        }
+        connection.execute(
+            "UPDATE tools SET metadata=?,updated_at=? WHERE id=?",
+            (json.dumps(metadata), utcnow(), tool_id),
+        )
+    evidence(
+        "tool.approval",
+        "tool",
+        tool_id,
+        "approved" if payload.approved else "rejected",
+        {"approver": payload.approver, "reason": payload.reason},
+    )
+    return {"id": tool_id, "approved": payload.approved}
+
+
+@app.post("/api/tools/{tool_id}/execute")
+async def execute_mcp_tool(tool_id: str, payload: MCPExecuteRequest):
+    with store.connect() as connection:
+        tool = connection.execute(
+            "SELECT * FROM tools WHERE id=?", (tool_id,)
+        ).fetchone()
+    if not tool:
+        raise HTTPException(404, "Tool not found")
+    if tool["kind"] != "mcp":
+        raise HTTPException(409, "Tool is not an MCP tool")
+
+    metadata = json.loads(tool["metadata"] or "{}")
+    approval = metadata.get("approval", {})
+    if metadata.get("require_approval", True) and not approval.get("approved"):
+        evidence("tool.execute", "tool", tool_id, "approval_required", {})
+        raise HTTPException(403, "Human approval required")
+    endpoint = tool["endpoint"]
+    if not endpoint:
+        raise HTTPException(409, "MCP endpoint is not configured")
+
+    request_body = {
+        "jsonrpc": "2.0",
+        "id": str(uuid.uuid4()),
+        "method": payload.method,
+        "params": payload.params,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.post(
+                endpoint,
+                json=request_body,
+                headers={"Accept": "application/json, text/event-stream"},
+            )
+            response.raise_for_status()
+            try:
+                result = response.json()
+            except json.JSONDecodeError:
+                result = {"body": response.text}
+    except (httpx.HTTPError, OSError) as exc:
+        evidence(
+            "tool.execute", "tool", tool_id, "failure", {"error": type(exc).__name__}
+        )
+        raise HTTPException(502, f"MCP execution failed: {type(exc).__name__}") from exc
+
+    evidence(
+        "tool.execute",
+        "tool",
+        tool_id,
+        "success",
+        {"http_status": response.status_code},
+    )
+    return {"tool_id": tool_id, "rpc": result}
 
 
 @app.post("/api/sessions")

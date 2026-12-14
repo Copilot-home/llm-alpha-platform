@@ -73,3 +73,14 @@ class ChatRequest(BaseModel):
     message: str
     model_id: str | None = None
     session_id: str = "llm-alpha-default"
+
+
+class ToolApproval(BaseModel):
+    approved: bool
+    approver: str = "operator"
+    reason: str | None = None
+
+
+class MCPExecuteRequest(BaseModel):
+    method: str = "tools/call"
+    params: dict = Field(default_factory=dict)

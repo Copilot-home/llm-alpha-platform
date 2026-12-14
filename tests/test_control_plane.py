@@ -108,3 +108,67 @@ def test_agent_session_release_evidence(client):
         == 200
     )
     assert client.get("/api/evidence").status_code == 200
+
+
+def test_tool_requires_approval_before_mcp_execution(client):
+    assert (
+        client.post(
+            "/api/tools",
+            json={
+                "id": "test-mcp",
+                "name": "Test MCP",
+                "kind": "mcp",
+                "endpoint": "http://127.0.0.1:9/mcp",
+                "metadata": {"require_approval": True},
+            },
+        ).status_code
+        == 200
+    )
+    blocked = client.post(
+        "/api/tools/test-mcp/execute",
+        json={"method": "tools/call", "params": {"name": "ping"}},
+    )
+    assert blocked.status_code == 403
+    approved = client.post(
+        "/api/tools/test-mcp/approval",
+        json={"approved": True, "approver": "test"},
+    )
+    assert approved.status_code == 200
+
+
+def test_postgres_backend_reports_not_configured(client):
+    response = client.post("/api/knowledge/postgres/health")
+    assert response.status_code == 200
+    assert response.json()["status"] in {"not_configured", "adapter_unavailable"}
+
+
+def test_operator_key_auth(monkeypatch):
+    monkeypatch.setenv("LLM_ALPHA_OPERATOR_KEY", "test-secret")
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    os.environ["LLM_ALPHA_DB"] = path
+    from llm_alpha_platform.app import app
+
+    with TestClient(app) as test_client:
+        assert test_client.get("/health").status_code == 200
+        denied = test_client.post(
+            "/api/providers",
+            json={
+                "id": "denied",
+                "name": "Denied",
+                "kind": "test",
+                "base_url": None,
+            },
+        )
+        assert denied.status_code == 401
+        allowed = test_client.post(
+            "/api/providers",
+            headers={"x-llm-alpha-key": "test-secret"},
+            json={
+                "id": "allowed",
+                "name": "Allowed",
+                "kind": "test",
+                "base_url": None,
+            },
+        )
+        assert allowed.status_code == 200
