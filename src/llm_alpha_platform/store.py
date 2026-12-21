@@ -182,6 +182,50 @@ MIGRATIONS: list[str | Callable[[sqlite3.Connection], None]] = [
     """,
     # 3: accent-insensitive (Vietnamese) knowledge search; reindex existing documents
     _rebuild_knowledge_fts,
+    # 4: per-model circuit breaker, tenant API keys, rate windows, metered cost
+    """
+    CREATE TABLE IF NOT EXISTS model_health (
+        model_id TEXT PRIMARY KEY,
+        state TEXT NOT NULL DEFAULT 'closed',
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        successes INTEGER NOT NULL DEFAULT 0,
+        failures INTEGER NOT NULL DEFAULT 0,
+        opened_at REAL,
+        probe_at REAL,
+        cooldown_seconds REAL NOT NULL DEFAULT 0,
+        latency_ewma_ms REAL,
+        last_error TEXT,
+        updated_at REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS api_keys (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        prefix TEXT NOT NULL,
+        key_hash TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT 'active',
+        allowed_models TEXT NOT NULL DEFAULT '[]',
+        rate_limit_rpm INTEGER,
+        budget_limit REAL,
+        budget_period TEXT NOT NULL DEFAULT 'monthly',
+        expires_at TEXT,
+        last_used_at TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY(tenant_id) REFERENCES tenants(id)
+    );
+    CREATE TABLE IF NOT EXISTS rate_windows (
+        api_key_id TEXT NOT NULL,
+        window_start INTEGER NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(api_key_id, window_start)
+    );
+    ALTER TABLE usage_records ADD COLUMN cost REAL;
+    ALTER TABLE usage_records ADD COLUMN api_key_id TEXT;
+    CREATE INDEX IF NOT EXISTS usage_records_key_time
+        ON usage_records(api_key_id, created_at);
+    CREATE INDEX IF NOT EXISTS usage_records_tenant_time
+        ON usage_records(tenant_id, created_at);
+    """,
 ]
 
 
@@ -237,3 +281,9 @@ class Store:
                 (max_rows,),
             )
             return cursor.rowcount
+
+    def prune_rate_windows(self, before_window: int) -> int:
+        with self.connect() as connection:
+            return connection.execute(
+                "DELETE FROM rate_windows WHERE window_start < ?", (before_window,)
+            ).rowcount

@@ -1,8 +1,13 @@
 FROM python:3.12-slim
 WORKDIR /app
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md requirements.lock ./
 COPY src ./src
-RUN python -m pip install --no-cache-dir . \
+# Dependencies come only from the hash-pinned lock (regenerate it with
+# `uv pip compile pyproject.toml --generate-hashes ...`, see README); a
+# tampered or substituted package fails the hash check.
+RUN python -m pip install --no-cache-dir --require-hashes -r requirements.lock \
+    && python -m pip install --no-cache-dir --no-deps . \
+    && python -m pip check \
     && useradd --system --uid 10001 --home-dir /app llmalpha \
     && mkdir -p /data && chown llmalpha /data
 USER llmalpha

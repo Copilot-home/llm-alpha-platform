@@ -16,6 +16,11 @@ dependencies = [
   # azure.identity.aio / azure.ai.projects.aio need an async HTTP transport
   "aiohttp>=3.9,<4",
   "openai>=3.0.0,<4",
+  # Imported directly (settings, metrics, HTTP instrumentation); also pulled in
+  # by mcp / azure-monitor-opentelemetry, but declared so they cannot vanish.
+  "pydantic-settings>=2.3,<3",
+  "opentelemetry-sdk>=1.25,<2",
+  "opentelemetry-instrumentation-fastapi>=0.46b0,<1",
 ]
 
 [project.optional-dependencies]

@@ -22,31 +22,33 @@ A typical setup:
 
 | Area | What it does |
 |---|---|
-| Catalogue | Register providers, models (capabilities, context window, cost per 1k tokens), tools, agents, tenants. Input is validated, and references between components must exist. |
-| Routing | `POST /api/route` picks a model by task (`chat`, `responses`, `embeddings`, `tool_calling`, `streaming`, `vision`), privacy and minimum context window. Unhealthy providers are skipped during a cooldown, then retried. |
-| Chat and gateway | `POST /api/chat` and the OpenAI-compatible `/v1` endpoints (models, chat completions, responses, embeddings, streaming). |
+| Catalogue | Register, update (`PATCH`) and delete providers, models (capabilities, context window, cost per 1k tokens), tools, agents and tenants. Input is validated; references must exist, and a component still referenced cannot be deleted. |
+| Routing | `POST /api/route` picks a model by task (`chat`, `responses`, `embeddings`, `tool_calling`, `streaming`, `vision`), privacy and minimum context window, ranked by `priority`, `cost` or `latency`, and returns its fallbacks. |
+| Resilience | Per-model circuit breaker (closed → open → half-open probe), automatic fallback to the next model within the same request, and SDK-level retries with timeouts. |
+| Chat and gateway | `POST /api/chat` and the OpenAI-compatible `/v1` endpoints (models, responses with streaming, embeddings). |
+| Tenant keys | Gateway keys per tenant, with allowed models, a requests-per-minute limit, a monthly or total budget and an expiry. Token usage and its cost are metered on every call. |
 | Incidents | Failures are recorded by component and kind, de-duplicated by occurrence count, and auto-resolved on recovery. A background loop rechecks unhealthy providers. |
-| Tools | MCP tools must be approved before `tools/list` or `tools/call` can run. |
+| Tools | MCP tools must be approved before `tools/list` or `tools/call` can run. Approval can limit which MCP tool names may be called, and a call can be checked against an agent's tool list. |
 | Knowledge | Full-text search, accent-insensitive (Vietnamese without diacritics works) and with prefix matching. |
-| Tenants | Entitlements with expiry, usage records, cost estimates. |
+| Tenants | Entitlements with expiry, usage records, cost estimates, suspension. |
 | Releases and evidence | Release records per component; an evidence log you can filter by component, action and result. |
+| Telemetry | OpenTelemetry metrics (requests, latency, tokens, cost, breaker changes, fallbacks, gateway rejections, HTTP server metrics), exported to Azure Monitor when configured and readable at `/api/telemetry`. |
 | Access | Operator, auditor and reader keys (see [Security](#security)). |
 | MCP server | Six read-only tools over the catalogue and knowledge base. |
 | CLI | `llm-alpha` health check. |
 
 ### Not designed for (yet)
 
-- **Public multi-tenant gateway**: there is no rate limiting and no automatic per-tenant usage metering, and `/docs` is public.
+- **Public internet exposure**: `/docs` is public, and rate limits apply per tenant key only (not per IP or to the operator API).
 - **High-throughput proxy**: it runs as a single Python process on SQLite.
-- **Billing**: usage is recorded through the API, not metered by the gateway, and seeded models have no price.
-- **Semantic RAG**: knowledge search is keyword-based, with no vector embeddings.
+- **Invoicing**: usage and cost are metered, but there are no invoices, and the seeded models have no price until you `PATCH` one.
+- **Semantic RAG**: knowledge search is keyword-based, with no vector embeddings, and there is no semantic cache.
 - **Agent runtime**: agents are registered and governed here, not executed.
 
 ### Known gaps
 
-- There is no update or delete API for components yet, so test data and prices cannot be changed after registration.
-- Routing can still pick a provider that has an open credential incident, because its status stays `reachable`.
-- Without Azure credentials, a Foundry call takes about 25 seconds to fail, while the `DefaultAzureCredential` chain runs.
+- Without Azure credentials the first Foundry call still takes about 25 seconds to fail (the `DefaultAzureCredential` chain). The breaker then opens for `LLM_ALPHA_BREAKER_AUTH_COOLDOWN_SECONDS`, so later requests skip it or fall back at once.
+- There is no prompt versioning, guardrail plugin or admin UI yet.
 
 ## Run
 
@@ -79,7 +81,28 @@ kill %1
 
 The control plane exposes `GET /v1/models`, `POST /v1/responses`, and `POST /v1/embeddings` for applications such as the Azure AI Search RAG sample. This gateway routes directly to registered model deployments; it is separate from `/api/chat`, which invokes the hosted Foundry agent.
 
-Set `LLM_ALPHA_GATEWAY_KEY` to a dedicated inference key. The gateway requires it as an `Authorization: Bearer` token and does not accept `LLM_ALPHA_OPERATOR_KEY`; keep both values in a secret store and never commit them.
+The gateway accepts an `Authorization: Bearer` token that is either the shared `LLM_ALPHA_GATEWAY_KEY` or a tenant key (below). It does not accept `LLM_ALPHA_OPERATOR_KEY`; keep every key in a secret store and never commit it. Until one of them exists, `/v1/*` returns `503 gateway_not_configured`.
+
+### Tenant keys
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/tenants/acme/keys -H 'Content-Type: application/json' \
+  -d '{"name": "rag-app", "allowed_models": ["azure:gpt-5-4"], "rate_limit_rpm": 60,
+       "budget_limit": 50, "budget_period": "monthly", "expires_at": "2027-12-31T00:00:00Z"}'
+```
+
+The response contains the secret (`llma_...`) once; only its SHA-256 is stored. `GET /api/tenants/{id}/keys` lists keys with what each has spent in its budget period, and `DELETE /api/keys/{key_id}` revokes one. Each call with a tenant key:
+
+- may only use `allowed_models` (empty allows every model); `/v1/models` lists just those;
+- is refused with `429 rate_limit_exceeded` and `Retry-After` above `rate_limit_rpm` requests per minute;
+- is refused with `429 insufficient_quota` once the key's metered cost reaches `budget_limit` (`monthly` restarts on the 1st, UTC; `total` never does);
+- is refused with `401` once the key is revoked or expired, and `403 tenant_inactive` while the tenant is suspended (`PATCH /api/tenants/{id}` with `{"status": "suspended"}`).
+
+Every successful call that reports token usage, from `/v1/*` or `/api/chat`, writes a usage record with its tokens and cost (from the model's `cost_per_1k`), the tenant and the key. The shared gateway key is not tied to a tenant, so its usage is recorded without one.
+
+### Fallback and responses
+
+A model's `metadata.fallbacks` (a list of model ids) is tried in order when the model fails with an error another model could avoid: rate limit, server error, timeout, connectivity, credential, missing configuration. Client errors (400, 404, 422) are returned at once. Fallbacks must have the same capabilities, respect `privacy`, and be allowed for the key; at most `LLM_ALPHA_FALLBACK_MAX_ATTEMPTS` models are tried. The `x-llm-alpha-model` response header names the model that answered and `x-llm-alpha-attempts` how many were tried. A stream falls back only before its first event.
 
 Only registered models with the required capabilities are eligible:
 
@@ -102,7 +125,9 @@ Setting any role key protects `/api/*`; send the key as `x-llm-alpha-key`. The k
 
 Read-only roles may still call `POST /api/route`, `POST /api/cost/estimate` and `POST /api/knowledge/postgres/health`. The `x-llm-alpha-role` header can only lower a key's role (for example an operator key acting as `reader`), never raise it.
 
-MCP tools must be approved through `POST /api/tools/{id}/approval` before they can run; approval cannot be set when the tool is registered and is tied to the endpoint that was approved. Set `LLM_ALPHA_TOOL_ALLOWED_HOSTS` (comma-separated host names) to restrict which hosts tool endpoints may call.
+MCP tools must be approved through `POST /api/tools/{id}/approval` before they can run; approval cannot be set when the tool is registered (nor through `PATCH`) and is tied to the endpoint that was approved, so changing the endpoint requires approval again. Set `LLM_ALPHA_TOOL_ALLOWED_HOSTS` (comma-separated host names) to restrict which hosts tool endpoints may call.
+
+An approval may carry `"allowed_tools": ["search", ...]`: `tools/call` for any other MCP tool name is refused with `403`, and `tools/list` only returns the allowed ones. `POST /api/tools/{id}/execute` with `"agent_id"` also refuses the call unless that agent lists the tool.
 
 ## Incidents
 
@@ -121,7 +146,52 @@ Unhandled errors return `500` with an `incident_id` and never include the except
 
 `POST /api/route` picks an enabled model whose capabilities include the `task` (`chat`, `responses`, `embeddings`, `tool_calling`, `streaming`, `vision`). `max_context_window` is the minimum context the request needs. `prefer_local` ranks providers on `localhost`/`127.0.0.1` (or with metadata `local: true`) first. `privacy: "private"` only routes to local providers or providers with metadata `private: true`.
 
+`strategy` ranks the eligible models:
+
+| Strategy | Order |
+|---|---|
+| `priority` (default) | model `metadata.priority`, lower first (default `100`) |
+| `cost` | `cost_per_1k` input + output, cheapest first; unpriced models last |
+| `latency` | measured latency (exponential moving average), fastest first; models not yet measured go first so they get measured |
+
+With `model_id` the order is that model, then its `metadata.fallbacks`. The response names the chosen model, the `reason`, and up to `LLM_ALPHA_FALLBACK_MAX_ATTEMPTS - 1` `fallbacks`; `/api/chat` and `/v1/*` try them in that order.
+
+### Circuit breaker
+
+Each model has a breaker, stored in the database so it survives restarts:
+
+- **closed**: calls flow. `LLM_ALPHA_BREAKER_FAILURE_THRESHOLD` (default `3`) consecutive failures open it.
+- **open**: routing skips the model for `LLM_ALPHA_BREAKER_COOLDOWN_SECONDS` (default `30`). A rejected credential (401/403, Azure authentication) opens it at once for `LLM_ALPHA_BREAKER_AUTH_COOLDOWN_SECONDS` (default `300`).
+- **half-open**: after the cooldown exactly one probe call is let through (`reason: "half-open probe after model cooldown"`). Success closes the breaker; failure opens it again.
+
+Rate limits, server errors, timeouts, connection failures and credential failures count. Client errors (400, 404, 422) and configuration errors do not. Before a failure reaches the breaker, the OpenAI SDK has already retried it `LLM_ALPHA_GATEWAY_MAX_RETRIES` times with backoff (connection failures only, for `/api/chat`). `GET /api/models/health` shows each model's state, failure counts, last error and latency; breaker changes are written to the evidence log as `model.breaker`.
+
+### Catalogue changes
+
+`PATCH /api/{providers|models|agents|tools|tenants}/{id}` changes only the fields sent. A provider's `kind` cannot change, and a new `base_url` resets its status to `unknown`. `DELETE` on the same paths returns `409` with `referenced_by` while other components use it: models of a provider, agents of a model or tool, entitlements and keys of a tenant.
+
 Provider `kind` is one of `azure-foundry`, `openai`, `openai-compatible`, `ollama`, `vllm`, `custom`. Model capabilities are limited to the task list above, and `cost_per_1k` is `{"input": n, "output": n, "currency": "USD"}`.
+
+## Configuration
+
+Tunables are read from the environment on every request (pydantic-settings), so an invalid value fails loudly instead of being ignored:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LLM_ALPHA_PROVIDER_RETRY_SECONDS` | `60` | how long an unreachable provider is skipped |
+| `LLM_ALPHA_HEALTH_INTERVAL_SECONDS` | `300` | background recheck interval (`0` disables) |
+| `LLM_ALPHA_EVIDENCE_MAX_ROWS` | `100000` | evidence rows kept (`0` disables pruning) |
+| `LLM_ALPHA_BREAKER_FAILURE_THRESHOLD` | `3` | consecutive failures that open a breaker |
+| `LLM_ALPHA_BREAKER_COOLDOWN_SECONDS` | `30` | open time before a probe |
+| `LLM_ALPHA_BREAKER_AUTH_COOLDOWN_SECONDS` | `300` | open time after a credential failure |
+| `LLM_ALPHA_LATENCY_EWMA_ALPHA` | `0.3` | weight of the newest latency sample |
+| `LLM_ALPHA_FALLBACK_MAX_ATTEMPTS` | `3` | models tried per request |
+| `LLM_ALPHA_GATEWAY_MAX_RETRIES` | `2` | SDK retries per model call |
+| `LLM_ALPHA_GATEWAY_TIMEOUT_SECONDS` | `60` | timeout per model call |
+
+## Telemetry
+
+Metrics are recorded with the OpenTelemetry SDK: `llm_alpha.model.requests` (by model, operation, outcome), `llm_alpha.model.latency`, `llm_alpha.model.tokens` (input/output), `llm_alpha.model.cost`, `llm_alpha.breaker.transitions`, `llm_alpha.route.fallbacks`, `llm_alpha.gateway.rejections`, and FastAPI's `http.server.*` metrics. With `APPLICATIONINSIGHTS_CONNECTION_STRING` set they are exported to Azure Monitor; either way `GET /api/telemetry` returns the process's current values as OTLP JSON, and `GET /api/metrics` includes a count of breakers by state.
 
 ## Knowledge search
 
@@ -153,6 +223,13 @@ docker compose up --build
 
 The container runs as a non-root user, has a health check on `/health`, and is published on `127.0.0.1:18080` only. Set `LLM_ALPHA_OPERATOR_KEY` before publishing it more widely.
 
+The image installs dependencies only from `requirements.lock`, with `pip --require-hashes`, so a substituted package fails the build. After changing dependencies in `pyproject.toml`, regenerate the lock and commit it:
+
+```bash
+uv pip compile pyproject.toml --generate-hashes --python-version 3.12 \
+  --python-platform x86_64-manylinux_2_28 --no-header -o requirements.lock
+```
+
 The `/api/chat` Foundry agent endpoint comes from provider `metadata.agent_endpoint` or `FOUNDRY_AGENT_ENDPOINT`.
 
 ## Test
@@ -163,4 +240,4 @@ python -m pytest
 python -m compileall -q src
 ```
 
-`/v1/*` returns `503 gateway_not_configured` until `LLM_ALPHA_GATEWAY_KEY` is set; this is expected.
+`/v1/*` returns `503 gateway_not_configured` until `LLM_ALPHA_GATEWAY_KEY` is set or a tenant key is issued; this is expected.

@@ -31,6 +31,17 @@ class CostPer1k(BaseModel):
     currency: str = Field(default="configured_currency", min_length=1, max_length=16)
 
 
+def known_capabilities(value: list[str] | None) -> list[str] | None:
+    if value is None:
+        return None
+    unknown = set(value) - MODEL_CAPABILITIES
+    if unknown:
+        raise ValueError(
+            f"unknown capabilities {sorted(unknown)}; use {sorted(MODEL_CAPABILITIES)}"
+        )
+    return list(dict.fromkeys(value))
+
+
 class ProviderCreate(BaseModel):
     id: ComponentId
     name: Name
@@ -49,6 +60,18 @@ class ProviderCreate(BaseModel):
     _base_url = field_validator("base_url")(classmethod(lambda cls, v: http_url(v)))
 
 
+class ProviderUpdate(BaseModel):
+    """Fields left out are unchanged. kind is fixed at registration."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: Name | None = None
+    base_url: str | None = None
+    enabled: bool | None = None
+    metadata: dict | None = None
+
+    _base_url = field_validator("base_url")(classmethod(lambda cls, v: http_url(v)))
+
+
 class ModelCreate(BaseModel):
     id: ComponentId
     name: Name
@@ -59,15 +82,26 @@ class ModelCreate(BaseModel):
     enabled: bool = True
     metadata: dict = Field(default_factory=dict)
 
-    @field_validator("capabilities")
-    @classmethod
-    def known_capabilities(cls, value: list[str]) -> list[str]:
-        unknown = set(value) - MODEL_CAPABILITIES
-        if unknown:
-            raise ValueError(
-                f"unknown capabilities {sorted(unknown)}; use {sorted(MODEL_CAPABILITIES)}"
-            )
-        return list(dict.fromkeys(value))
+    _capabilities = field_validator("capabilities")(
+        classmethod(lambda cls, v: known_capabilities(v))
+    )
+
+
+class ModelUpdate(BaseModel):
+    """Fields left out are unchanged. metadata.fallbacks lists fallback model ids;
+    metadata.priority (lower first) orders the priority routing strategy."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: Name | None = None
+    capabilities: list[str] | None = None
+    context_window: int | None = Field(default=None, gt=0)
+    cost_per_1k: CostPer1k | None = None
+    enabled: bool | None = None
+    metadata: dict | None = None
+
+    _capabilities = field_validator("capabilities")(
+        classmethod(lambda cls, v: known_capabilities(v))
+    )
 
 
 class AgentCreate(BaseModel):
@@ -80,12 +114,32 @@ class AgentCreate(BaseModel):
     metadata: dict = Field(default_factory=dict)
 
 
+class AgentUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Name | None = None
+    version: str | None = Field(default=None, min_length=1, max_length=64)
+    status: Literal["registered", "active", "disabled"] | None = None
+    model_id: str | None = None
+    instructions: str | None = None
+    tools: list[str] | None = None
+    metadata: dict | None = None
+
+
 class ToolCreate(BaseModel):
     id: ComponentId
     name: Name
     kind: Annotated[str, Field(min_length=1, max_length=64)]
     endpoint: str | None = None
     metadata: dict = Field(default_factory=dict)
+
+
+class ToolUpdate(BaseModel):
+    """Changing the endpoint voids the existing approval."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: Name | None = None
+    endpoint: str | None = None
+    metadata: dict | None = None
 
 
 class SessionCreate(BaseModel):
@@ -112,12 +166,17 @@ class RouteRequest(BaseModel):
     privacy: Literal["standard", "private"] = "standard"
     # Minimum context window the request needs (tokens).
     max_context_window: int | None = Field(default=None, gt=0)
+    # priority: metadata.priority (lower first); cost: cheapest cost_per_1k first;
+    # latency: lowest measured latency first (unmeasured models are tried first).
+    strategy: Literal["priority", "cost", "latency"] = "priority"
 
 
 class RouteResponse(BaseModel):
     model_id: str
     provider_id: str
     reason: str
+    strategy: str
+    fallbacks: list[str]
 
 
 class ChatRequest(BaseModel):
@@ -151,17 +210,40 @@ class ToolApproval(BaseModel):
     approved: bool
     approver: str = "operator"
     reason: str | None = None
+    # MCP tool names this server may run with tools/call; None allows all.
+    allowed_tools: list[Annotated[str, Field(min_length=1)]] | None = None
 
 
 class MCPExecuteRequest(BaseModel):
     method: str = "tools/call"
     params: dict = Field(default_factory=dict)
+    # When set, the agent must list this tool among its tools.
+    agent_id: str | None = None
 
 
 class TenantCreate(BaseModel):
     id: ComponentId
     name: Name
     metadata: dict = Field(default_factory=dict)
+
+
+class TenantUpdate(BaseModel):
+    """A suspended tenant's API keys are refused by the gateway."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: Name | None = None
+    status: Literal["active", "suspended"] | None = None
+    metadata: dict | None = None
+
+
+class ApiKeyCreate(BaseModel):
+    name: Name
+    # Model ids this key may call; empty allows every enabled model.
+    allowed_models: list[ComponentId] = Field(default_factory=list)
+    rate_limit_rpm: int | None = Field(default=None, gt=0)
+    budget_limit: float | None = Field(default=None, ge=0)
+    budget_period: Literal["monthly", "total"] = "monthly"
+    expires_at: datetime | None = None
 
 
 class EntitlementCreate(BaseModel):

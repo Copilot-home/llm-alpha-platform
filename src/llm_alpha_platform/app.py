@@ -15,14 +15,20 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
-from azure.core.exceptions import AzureError, ClientAuthenticationError
+from azure.core.exceptions import AzureError
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
-from openai import APIConnectionError, APIError, AsyncOpenAI
+from openai import APIError, AsyncOpenAI
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from pydantic import BaseModel
 
+from . import telemetry
+from .governance import KeyContext, KeyRegistry, Rejection
 from .incidents import IncidentTracker
 from .models import (
     AgentCreate,
+    AgentUpdate,
+    ApiKeyCreate,
     ChatRequest,
     EntitlementCreate,
     GatewayEmbeddingsRequest,
@@ -31,20 +37,25 @@ from .models import (
     KnowledgeDocumentCreate,
     MCPExecuteRequest,
     ModelCreate,
+    ModelUpdate,
     ProviderCreate,
+    ProviderUpdate,
     RouteRequest,
     SessionCreate,
     TenantCreate,
+    TenantUpdate,
     ToolApproval,
     ToolCreate,
+    ToolUpdate,
     UsageCreate,
 )
+from .resilience import CredentialUnavailable, Failure, ModelHealth, classify
+from .settings import get_settings
 from .store import Store, fold_text
 
 logger = logging.getLogger("llm_alpha")
 
 PROVIDER_ERRORS = (APIError, AzureError, httpx.HTTPError)
-CONNECTIVITY_ERRORS = (APIConnectionError, httpx.TransportError)
 FOUNDRY_SCOPE = "https://ai.azure.com/.default"
 
 
@@ -62,6 +73,8 @@ def db_path_from_env() -> Path:
 
 store = Store(db_path_from_env())
 incidents = IncidentTracker(store)
+model_health = ModelHealth(store)
+api_keys = KeyRegistry(store)
 
 
 def evidence(
@@ -93,12 +106,12 @@ def evidence(
 def configure_observability() -> None:
     appinsights_connection = os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING")
     if not appinsights_connection:
+        telemetry.configure(None)
         return
     try:
-        from azure.monitor.opentelemetry import configure_azure_monitor
-
-        configure_azure_monitor(connection_string=appinsights_connection)
+        telemetry.configure(appinsights_connection)
     except (ImportError, RuntimeError, ValueError) as exc:
+        telemetry.ensure_local()
         evidence(
             "observability.configure",
             "platform",
@@ -215,7 +228,7 @@ async def lifespan(_app: FastAPI):
             "evidence_pruned": pruned,
         },
     )
-    interval = float(os.environ.get("LLM_ALPHA_HEALTH_INTERVAL_SECONDS", "300"))
+    interval = get_settings().health_interval_seconds
     health_task = (
         asyncio.create_task(provider_health_loop(interval)) if interval > 0 else None
     )
@@ -231,6 +244,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="LLM_ALPHA Control Plane", version="0.1.0", lifespan=lifespan)
+# HTTP server spans and http.server.* metrics for every route except /health.
+FastAPIInstrumentor.instrument_app(app, excluded_urls="health")
 
 
 # ---------------------------------------------------------------------------
@@ -373,49 +388,70 @@ def role_for_key(supplied: str | None) -> str | None:
     return max(matched, key=ROLE_RANK.__getitem__) if matched else None
 
 
+def gateway_error(
+    status: int, code: str, message: str, retry_after: int | None = None
+) -> JSONResponse:
+    """An error in the OpenAI wire format, so OpenAI SDK clients can read it."""
+    error_type = {
+        401: "authentication_error",
+        403: "permission_error",
+        429: "rate_limit_error",
+    }.get(status, "server_error")
+    return JSONResponse(
+        status_code=status,
+        content={"error": {"message": message, "type": error_type, "code": code}},
+        headers={"Retry-After": str(retry_after)} if retry_after else None,
+    )
+
+
+def gateway_auth(request: Request) -> JSONResponse | None:
+    """Admit a /v1 request with the shared gateway key or a tenant API key.
+
+    The shared key (LLM_ALPHA_GATEWAY_KEY) is unrestricted and unmetered by
+    tenant. A tenant key carries its own model list, rate limit and budget.
+    """
+    gateway_key = os.environ.get("LLM_ALPHA_GATEWAY_KEY")
+    request.state.api_key = None
+    if not gateway_key and not api_keys.any_issued():
+        return gateway_error(
+            503, "gateway_not_configured", "LLM_ALPHA inference gateway is not configured"
+        )
+    scheme, separator, supplied = request.headers.get("authorization", "").partition(" ")
+    supplied = supplied.strip() if separator and scheme.lower() == "bearer" else ""
+    if gateway_key and keys_match(supplied, gateway_key):
+        return None
+    outcome = api_keys.authenticate(supplied) if supplied else None
+    if isinstance(outcome, KeyContext):
+        outcome = api_keys.admit(outcome) or outcome
+    if isinstance(outcome, KeyContext):
+        request.state.api_key = outcome
+        return None
+    rejection = outcome or Rejection(
+        401, "invalid_api_key", "Invalid or missing inference gateway API key"
+    )
+    telemetry.gateway_rejections.add(1, {"code": rejection.code})
+    evidence(
+        "auth.denied",
+        "http",
+        request.url.path,
+        "denied",
+        {
+            "method": request.method,
+            "code": rejection.code,
+            "client": request.client.host if request.client else None,
+        },
+    )
+    return gateway_error(
+        rejection.status, rejection.code, rejection.message, rejection.retry_after
+    )
+
+
 @app.middleware("http")
 async def operator_api_auth(request: Request, call_next):
-    gateway_key = os.environ.get("LLM_ALPHA_GATEWAY_KEY")
     if request.url.path.startswith("/v1/"):
-        if not gateway_key:
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": {
-                        "message": "LLM_ALPHA inference gateway is not configured",
-                        "type": "server_error",
-                        "code": "gateway_not_configured",
-                    }
-                },
-            )
-        scheme, separator, supplied_key = request.headers.get(
-            "authorization", ""
-        ).partition(" ")
-        if (
-            not separator
-            or scheme.lower() != "bearer"
-            or not keys_match(supplied_key, gateway_key)
-        ):
-            evidence(
-                "auth.denied",
-                "http",
-                request.url.path,
-                "denied",
-                {
-                    "method": request.method,
-                    "client": request.client.host if request.client else None,
-                },
-            )
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "error": {
-                        "message": "Invalid or missing inference gateway API key",
-                        "type": "authentication_error",
-                        "code": "invalid_api_key",
-                    }
-                },
-            )
+        denied = gateway_auth(request)
+        if denied:
+            return denied
 
     if request.url.path.startswith("/api/") and role_keys():
         key_role = role_for_key(request.headers.get("x-llm-alpha-key"))
@@ -572,11 +608,31 @@ def metrics():
             for name, table in tables.items()
         }
     totals["open_incidents"] = incidents.summary()["open"]
+    breakers: dict[str, int] = {}
+    for row in model_health.snapshot().values():
+        breakers[row["state"]] = breakers.get(row["state"], 0) + 1
     return {
         "totals": totals,
         "provider_status": provider_status,
         "evidence_result": evidence_result,
+        "model_breakers": breakers,
     }
+
+
+@app.get("/api/models/health")
+def models_health():
+    """Circuit breaker state and latency EWMA per model (models never called are absent)."""
+    rows = model_health.snapshot()
+    return [
+        {**row, "availability": ModelHealth.availability(row) or "cooling_down"}
+        for row in rows.values()
+    ]
+
+
+@app.get("/api/telemetry")
+def telemetry_snapshot():
+    """OpenTelemetry metrics collected in this process, as OTLP JSON."""
+    return {"exporter": telemetry.exporter(), "metrics": telemetry.snapshot()}
 
 
 @app.get("/api/observability")
@@ -584,9 +640,39 @@ def observability_status():
     connection_string = os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING")
     return {
         "azure_monitor_configured": bool(connection_string),
-        "verified": False,
+        "verified": telemetry.exporter() == "azure-monitor",
         "status": "configured" if connection_string else "not_configured",
+        "metrics_exporter": telemetry.exporter(),
     }
+
+
+def model_rates(model: Any) -> dict[str, Any]:
+    """{input, output, currency, verified} from a model row; 422 if malformed."""
+    try:
+        cost_per_1k = json.loads(model["cost_per_1k"] or "{}")
+        rates = {
+            "input": float(cost_per_1k.get("input", 0)),
+            "output": float(cost_per_1k.get("output", 0)),
+            "currency": cost_per_1k.get("currency", "configured_currency"),
+            "verified": bool(cost_per_1k),
+        }
+    except (TypeError, ValueError, AttributeError):
+        incidents.record(
+            "model",
+            model["id"],
+            "invalid_cost_config",
+            severity="warning",
+            message="cost_per_1k is not a valid {input, output} map",
+        )
+        raise HTTPException(422, "Model cost configuration is invalid")
+    return rates
+
+
+def token_cost(rates: dict[str, Any], input_tokens: int, output_tokens: int) -> float:
+    return round(
+        (input_tokens / 1000) * rates["input"] + (output_tokens / 1000) * rates["output"],
+        6,
+    )
 
 
 @app.post("/api/cost/estimate")
@@ -599,29 +685,14 @@ def cost_estimate(model_id: str, input_tokens: int = 0, output_tokens: int = 0):
         ).fetchone()
     if not model:
         raise HTTPException(404, "Model not found")
-    try:
-        cost_per_1k = json.loads(model["cost_per_1k"] or "{}")
-        input_rate = float(cost_per_1k.get("input", 0))
-        output_rate = float(cost_per_1k.get("output", 0))
-    except (TypeError, ValueError, AttributeError):
-        incidents.record(
-            "model",
-            model_id,
-            "invalid_cost_config",
-            severity="warning",
-            message="cost_per_1k is not a valid {input, output} map",
-        )
-        raise HTTPException(422, "Model cost configuration is invalid")
+    rates = model_rates(model)
     estimate = {
         "model_id": model_id,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
-        "estimated_cost": round(
-            (input_tokens / 1000) * input_rate + (output_tokens / 1000) * output_rate,
-            6,
-        ),
-        "currency": cost_per_1k.get("currency", "configured_currency"),
-        "verified": bool(cost_per_1k),
+        "estimated_cost": token_cost(rates, input_tokens, output_tokens),
+        "currency": rates["currency"],
+        "verified": rates["verified"],
     }
     evidence(
         "cost.estimate",
@@ -775,12 +846,114 @@ def list_providers():
         ]
 
 
+# ---------------------------------------------------------------------------
+# Updating and deleting components
+# ---------------------------------------------------------------------------
+
+# Columns stored as JSON text.
+JSON_COLUMNS = {"metadata", "capabilities", "cost_per_1k", "tools"}
+BOOL_COLUMNS = {"enabled"}
+
+
+def get_component(component_type: str, component_id: str) -> dict[str, Any]:
+    table = COMPONENT_TABLES[component_type]
+    with store.connect() as connection:
+        row = connection.execute(
+            f"SELECT * FROM {table} WHERE id=?", (component_id,)
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, f"{component_type.capitalize()} {component_id!r} not found")
+    return dict(row)
+
+
+def update_component(
+    component_type: str,
+    component_id: str,
+    payload: BaseModel,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Apply the fields the client sent (exclude_unset); others stay unchanged."""
+    changes = {**payload.model_dump(exclude_unset=True), **(extra or {})}
+    if not changes:
+        raise HTTPException(422, "No fields to update")
+    get_component(component_type, component_id)
+    columns, values = [], []
+    for column, value in changes.items():
+        if column in JSON_COLUMNS and value is not None:
+            value = json.dumps(value)
+        elif column in BOOL_COLUMNS and value is not None:
+            value = int(value)
+        columns.append(f"{column}=?")
+        values.append(value)
+    columns.append("updated_at=?")
+    values.append(utcnow())
+    table = COMPONENT_TABLES[component_type]
+    with store.connect() as connection:
+        connection.execute(
+            f"UPDATE {table} SET {','.join(columns)} WHERE id=?",
+            (*values, component_id),
+        )
+    evidence(
+        f"{component_type}.update",
+        component_type,
+        component_id,
+        "success",
+        {"fields": sorted(changes)},
+    )
+    return get_component(component_type, component_id)
+
+
+def delete_component(
+    component_type: str, component_id: str, blockers: dict[str, list[str]]
+) -> dict[str, Any]:
+    """Delete unless other components still reference it (409 names them)."""
+    get_component(component_type, component_id)
+    in_use = {kind: ids for kind, ids in blockers.items() if ids}
+    if in_use:
+        raise HTTPException(
+            409,
+            {
+                "message": f"{component_type.capitalize()} is still referenced",
+                "referenced_by": in_use,
+            },
+        )
+    table = COMPONENT_TABLES[component_type]
+    with store.connect() as connection:
+        connection.execute(f"DELETE FROM {table} WHERE id=?", (component_id,))
+    incidents.resolve_component(
+        component_type, component_id, resolution="auto: component deleted"
+    )
+    evidence(f"{component_type}.delete", component_type, component_id, "success", {})
+    return {"id": component_id, "status": "deleted"}
+
+
+def referencing_ids(query: str, *params: Any) -> list[str]:
+    with store.connect() as connection:
+        return [row[0] for row in connection.execute(query, params)]
+
+
+@app.patch("/api/providers/{provider_id}")
+def update_provider(provider_id: str, payload: ProviderUpdate):
+    # A new address has not been checked yet.
+    extra = {"status": "unknown"} if "base_url" in payload.model_fields_set else None
+    return update_component("provider", provider_id, payload, extra)
+
+
+@app.delete("/api/providers/{provider_id}")
+def delete_provider(provider_id: str):
+    return delete_component(
+        "provider",
+        provider_id,
+        {"models": referencing_ids("SELECT id FROM models WHERE provider_id=?", provider_id)},
+    )
+
+
 UNHEALTHY_PROVIDER_STATUSES = ("unreachable", "degraded")
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 def provider_retry_seconds() -> float:
-    return float(os.environ.get("LLM_ALPHA_PROVIDER_RETRY_SECONDS", "60"))
+    return get_settings().provider_retry_seconds
 
 
 def provider_is_local(base_url: str | None, metadata: dict[str, Any]) -> bool:
@@ -918,12 +1091,14 @@ async def provider_health_loop(interval: float) -> None:
         try:
             await recheck_unhealthy_providers()
             store.prune_evidence(evidence_max_rows())
+            # Rate windows are per minute; keep only the last few.
+            store.prune_rate_windows(int(time.time() // 60) - 5)
         except Exception:
             logger.exception("provider health loop iteration failed")
 
 
 def evidence_max_rows() -> int:
-    return int(os.environ.get("LLM_ALPHA_EVIDENCE_MAX_ROWS", "100000"))
+    return get_settings().evidence_max_rows
 
 
 @app.post("/api/providers/{provider_id}/health")
@@ -977,24 +1152,63 @@ def list_models():
         ]
 
 
-@app.post("/api/route")
-def route_model(payload: RouteRequest):
+@app.patch("/api/models/{model_id}")
+def update_model(model_id: str, payload: ModelUpdate):
+    return update_component("model", model_id, payload)
+
+
+@app.delete("/api/models/{model_id}")
+def delete_model(model_id: str):
+    result = delete_component(
+        "model",
+        model_id,
+        {"agents": referencing_ids("SELECT id FROM agents WHERE model_id=?", model_id)},
+    )
+    model_health.reset(model_id)
+    return result
+
+
+def plan_route(
+    payload: RouteRequest,
+    *,
+    required: frozenset[str] = frozenset(),
+    allowed: KeyContext | None = None,
+) -> list[dict[str, Any]]:
+    """Every model that may serve the request, best first.
+
+    With payload.model_id the chain is that model followed by its
+    metadata.fallbacks, in that order. Without it, every eligible model is
+    ranked by payload.strategy. Either way models whose provider or circuit
+    breaker is cooling down are left out, and ones being retried after a
+    cooldown (a probe) come after healthy ones.
+    """
     with store.connect() as connection:
-        rows = connection.execute(
-            "SELECT m.*,p.kind,p.base_url,p.status AS provider_status,"
-            "p.updated_at AS provider_checked_at,p.metadata AS provider_metadata "
-            "FROM models m JOIN providers p ON p.id=m.provider_id "
-            "WHERE m.enabled=1 AND p.enabled=1",
-            (),
-        ).fetchall()
-    required_capability = payload.task  # every route task is also a capability
+        rows = {
+            row["id"]: dict(row)
+            for row in connection.execute(
+                "SELECT m.*,p.kind,p.base_url,p.status AS provider_status,"
+                "p.updated_at AS provider_checked_at,p.metadata AS provider_metadata "
+                "FROM models m JOIN providers p ON p.id=m.provider_id "
+                "WHERE m.enabled=1 AND p.enabled=1"
+            )
+        }
+    chain: list[str] | None = None
+    if payload.model_id:
+        primary = rows.get(payload.model_id)
+        fallbacks = (
+            json.loads(primary["metadata"] or "{}").get("fallbacks", []) if primary else []
+        )
+        chain = list(dict.fromkeys([payload.model_id, *fallbacks]))
+    health = model_health.snapshot()
+    needed = {payload.task, *required}  # every route task is also a capability
     candidates = []
-    for row in rows:
-        if required_capability not in json.loads(row["capabilities"] or "[]"):
-            continue
-        if payload.model_id and row["id"] != payload.model_id:
+    for model_id in chain if chain is not None else list(rows):
+        row = rows.get(model_id)
+        if not row or not needed <= set(json.loads(row["capabilities"] or "[]")):
             continue
         if payload.provider_id and row["provider_id"] != payload.provider_id:
+            continue
+        if allowed and not allowed.allows(model_id):
             continue
         if (
             payload.max_context_window
@@ -1008,76 +1222,93 @@ def route_model(payload: RouteRequest):
             local or provider_metadata.get("private") is True
         ):
             continue
-        available = provider_available(row["provider_status"], row["provider_checked_at"])
-        if available is None:
+        provider_state = provider_available(
+            row["provider_status"], row["provider_checked_at"]
+        )
+        breaker_state = ModelHealth.availability(health.get(model_id))
+        if provider_state is None or breaker_state is None:
             continue
-        candidates.append((row, local, available))
+        metadata = json.loads(row["metadata"] or "{}")
+        try:
+            rates = json.loads(row["cost_per_1k"] or "null") or {}
+            unit_cost = float(rates["input"]) + float(rates["output"])
+        except (KeyError, TypeError, ValueError):
+            unit_cost = float("inf")  # unpriced models rank last on cost
+        latency = (health.get(model_id) or {}).get("latency_ewma_ms")
+        candidates.append(
+            {
+                "model_id": model_id,
+                "provider_id": row["provider_id"],
+                "local": local,
+                "availability": (
+                    "available"
+                    if provider_state == breaker_state == "available"
+                    else ("retry" if provider_state == "retry" else "probe")
+                ),
+                "chain_index": len(candidates),
+                "priority": metadata.get("priority", 100),
+                "cost": unit_cost,
+                # Unmeasured models go first so they get measured.
+                "latency": -1.0 if latency is None else latency,
+            }
+        )
+    candidates.sort(
+        key=lambda c: (
+            c["availability"] != "available",
+            payload.prefer_local and not c["local"],
+            # An explicit chain keeps its order; otherwise the strategy decides.
+            c["chain_index"] if chain is not None else c[payload.strategy],
+            c["chain_index"],
+        )
+    )
+    return candidates
+
+
+ROUTE_REASONS = {
+    "available": "eligible and configured",
+    "retry": "retrying provider after cooldown",
+    "probe": "half-open probe after model cooldown",
+}
+
+
+@app.post("/api/route")
+def route_model(payload: RouteRequest):
+    candidates = plan_route(payload)
     if not candidates:
         evidence(
             "model.route", "model", payload.model_id, "no_route", payload.model_dump()
         )
         raise HTTPException(404, "No eligible model")
-    # Healthy providers first; a provider retried after its cooldown comes last.
-    candidates.sort(
-        key=lambda item: (
-            item[2] != "available",
-            payload.prefer_local and not item[1],
-        )
-    )
-    selected, _local, availability = candidates[0]
-    evidence("model.route", "model", selected["id"], "success", payload.model_dump())
+    selected = candidates[0]
+    reason = ROUTE_REASONS[selected["availability"]]
+    if payload.model_id and selected["model_id"] != payload.model_id:
+        reason = f"fallback: {payload.model_id} is unavailable"
+    max_attempts = get_settings().fallback_max_attempts
+    evidence("model.route", "model", selected["model_id"], "success", payload.model_dump())
     return {
-        "model_id": selected["id"],
+        "model_id": selected["model_id"],
         "provider_id": selected["provider_id"],
-        "reason": (
-            "eligible and configured"
-            if availability == "available"
-            else "retrying provider after cooldown"
-        ),
+        "reason": reason,
+        "strategy": payload.strategy,
+        "fallbacks": [c["model_id"] for c in candidates[1:max_attempts]],
     }
 
 
 # ---------------------------------------------------------------------------
-# OpenAI-compatible inference gateway
+# Invoking models: breaker, fallback, metering
 # ---------------------------------------------------------------------------
 
 
-def gateway_target(model_name: str, task: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def load_target(model_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A model row (metadata decoded) and its provider, ready to invoke."""
     with store.connect() as connection:
-        rows = connection.execute(
-            "SELECT m.*,p.kind,p.base_url,p.enabled AS provider_enabled,"
-            "p.status AS provider_status,p.updated_at AS provider_updated_at,"
-            "p.metadata AS provider_metadata "
-            "FROM models m JOIN providers p ON p.id=m.provider_id "
-            "WHERE m.enabled=1 AND p.enabled=1"
-        ).fetchall()
-
-    matches = []
-    for row in rows:
-        metadata = json.loads(row["metadata"] or "{}")
-        aliases = {
-            row["id"],
-            row["name"],
-            metadata.get("deployment"),
-            metadata.get("model"),
-        }
-        if model_name in aliases:
-            matches.append(row)
-
-    if not matches:
-        raise HTTPException(404, "Model is not registered or enabled")
-    if len(matches) > 1:
-        raise HTTPException(409, "Model name is ambiguous; use its registry ID")
-
-    row = matches[0]
-    capabilities = set(json.loads(row["capabilities"] or "[]"))
-    required_capability = {"responses": "responses", "embeddings": "embeddings"}[task]
-    if required_capability not in capabilities:
-        raise HTTPException(409, f"Registered model does not support {task}")
-    if provider_available(row["provider_status"], row["provider_updated_at"]) is None:
-        raise HTTPException(503, "Registered model provider is unavailable")
-
-    route_model(RouteRequest(model_id=row["id"], task=task))
+        row = connection.execute(
+            "SELECT m.*,p.kind,p.base_url,p.metadata AS provider_metadata "
+            "FROM models m JOIN providers p ON p.id=m.provider_id WHERE m.id=?",
+            (model_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "Selected model or provider disappeared")
     model = dict(row)
     model["metadata"] = json.loads(model["metadata"] or "{}")
     provider = {
@@ -1087,6 +1318,216 @@ def gateway_target(model_name: str, task: str) -> tuple[dict[str, Any], dict[str
         "metadata": json.loads(row["provider_metadata"] or "{}"),
     }
     return model, provider
+
+
+def usage_tokens(usage: Any) -> tuple[int, int]:
+    """(input, output) tokens from an OpenAI usage object or dict, in any API shape."""
+    if usage is None:
+        return 0, 0
+
+    def get(name: str) -> Any:
+        return usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+
+    try:
+        input_tokens = int(get("input_tokens") or get("prompt_tokens") or 0)
+        output_tokens = int(get("output_tokens") or get("completion_tokens") or 0)
+        if not input_tokens and not output_tokens:  # embeddings report total only
+            input_tokens = int(get("total_tokens") or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+    return input_tokens, output_tokens
+
+
+def meter_usage(
+    model: dict[str, Any], usage: Any, key: KeyContext | None, operation: str
+) -> dict[str, Any] | None:
+    """Write a usage record (with cost) for a successful call that reported tokens."""
+    input_tokens, output_tokens = usage_tokens(usage)
+    if not input_tokens and not output_tokens:
+        return None
+    try:
+        rates = model_rates(model)
+    except HTTPException:
+        rates = {"input": 0.0, "output": 0.0, "currency": "unknown", "verified": False}
+    cost = token_cost(rates, input_tokens, output_tokens)
+    metered = {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost": cost,
+        "currency": rates["currency"],
+        "priced": rates["verified"],
+    }
+    with store.connect() as connection:
+        connection.execute(
+            "INSERT INTO usage_records(id,tenant_id,component_type,component_id,units,"
+            "metadata,created_at,cost,api_key_id) VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                str(uuid.uuid4()),
+                key.tenant_id if key else None,
+                "model",
+                model["id"],
+                input_tokens + output_tokens,
+                json.dumps({"operation": operation, **metered}),
+                utcnow(),
+                cost,
+                key.id if key else None,
+            ),
+        )
+    labels = {"model": model["id"], "operation": operation}
+    telemetry.model_tokens.add(input_tokens, {**labels, "direction": "input"})
+    telemetry.model_tokens.add(output_tokens, {**labels, "direction": "output"})
+    telemetry.model_cost.add(cost, {**labels, "currency": rates["currency"]})
+    return metered
+
+
+def invocation_failed(
+    action: str, model: dict[str, Any], exc: BaseException, incident_kind: str
+) -> Failure:
+    """Classify a failed call, record it on the right component, feed the breaker."""
+    failure = classify(exc)
+    provider_id = model["provider_id"]
+    error = type(exc).__name__
+    evidence(
+        action,
+        "model",
+        model["id"],
+        "failure",
+        {"provider_id": provider_id, "error": error, "failure": failure.kind},
+    )
+    telemetry.model_requests.add(
+        1, {"model": model["id"], "operation": action, "outcome": failure.kind}
+    )
+    if failure.kind == "auth":
+        incidents.record(
+            "provider",
+            provider_id,
+            "credential",
+            message="Provider credential was rejected or is unavailable",
+            details={"model_id": model["id"], "error": error},
+        )
+    elif failure.kind == "connectivity":
+        provider_unreachable(provider_id)
+        incidents.record(
+            "provider",
+            provider_id,
+            "connectivity",
+            message="Model provider could not be reached",
+            details={"model_id": model["id"], "error": error},
+        )
+    elif failure.kind == "dependency":
+        dependency_incident(provider_id, exc)
+    elif failure.kind == "config":
+        # dependency_incident() raises with a cause and has recorded its own incident.
+        if exc.status_code == 503 and exc.__cause__ is None:
+            config_incident("provider", provider_id, exc)
+    else:
+        incidents.record(
+            "model",
+            model["id"],
+            incident_kind,
+            message="Model provider request failed",
+            details={
+                "provider_id": provider_id,
+                "error": error,
+                "status_code": failure.status_code,
+            },
+        )
+    if model_health.failure(model["id"], failure):
+        telemetry.breaker_transitions.add(1, {"model": model["id"], "state": "open"})
+        evidence("model.breaker", "model", model["id"], "open", {"failure": failure.kind})
+    return failure
+
+
+def invocation_succeeded(
+    action: str,
+    model: dict[str, Any],
+    latency_ms: float,
+    usage: Any,
+    key: KeyContext | None,
+    incident_kind: str,
+    **details: Any,
+) -> dict[str, Any] | None:
+    evidence(
+        action,
+        "model",
+        model["id"],
+        "success",
+        {"provider_id": model["provider_id"], "latency_ms": latency_ms, **details},
+    )
+    incidents.resolve_component("model", model["id"], kinds=(incident_kind,))
+    provider_recovered(model["provider_id"])
+    previous = model_health.success(model["id"], latency_ms)
+    if previous:
+        telemetry.breaker_transitions.add(1, {"model": model["id"], "state": "closed"})
+        evidence("model.breaker", "model", model["id"], "closed", {"from": previous})
+    labels = {"model": model["id"], "operation": action}
+    telemetry.model_requests.add(1, {**labels, "outcome": "success"})
+    telemetry.model_latency.record(latency_ms, labels)
+    return meter_usage(model, usage, key, action)
+
+
+def served_by(
+    requested: str, model: dict[str, Any], attempts: list[dict[str, Any]]
+) -> dict[str, str]:
+    if model["id"] != requested:
+        telemetry.fallbacks.add(1, {"requested": requested, "served": model["id"]})
+    return {"x-llm-alpha-model": model["id"], "x-llm-alpha-attempts": str(len(attempts) + 1)}
+
+
+# ---------------------------------------------------------------------------
+# OpenAI-compatible inference gateway
+# ---------------------------------------------------------------------------
+
+
+def gateway_targets(
+    model_name: str,
+    task: str,
+    key: KeyContext | None,
+    required: frozenset[str] = frozenset(),
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """The requested model and its eligible fallbacks, each with its provider."""
+    with store.connect() as connection:
+        rows = connection.execute(
+            "SELECT m.* FROM models m JOIN providers p ON p.id=m.provider_id "
+            "WHERE m.enabled=1 AND p.enabled=1"
+        ).fetchall()
+    matches = []
+    for row in rows:
+        metadata = json.loads(row["metadata"] or "{}")
+        aliases = {row["id"], row["name"], metadata.get("deployment"), metadata.get("model")}
+        if model_name in aliases:
+            matches.append(row)
+    if not matches:
+        raise HTTPException(404, "Model is not registered or enabled")
+    if len(matches) > 1:
+        raise HTTPException(409, "Model name is ambiguous; use its registry ID")
+    primary = matches[0]
+    if key and not key.allows(primary["id"]):
+        raise HTTPException(403, "This API key may not use this model")
+    capabilities = set(json.loads(primary["capabilities"] or "[]"))
+    if task not in capabilities:
+        raise HTTPException(409, f"Registered model does not support {task}")
+    missing = sorted(required - capabilities)
+    if missing:
+        raise HTTPException(
+            409, f"Registered model does not support {missing[0].replace('_', ' ')}"
+        )
+    plan = plan_route(
+        RouteRequest(model_id=primary["id"], task=task), required=required, allowed=key
+    )
+    if not plan:
+        raise HTTPException(503, "Registered model provider is unavailable")
+    targets = []
+    for index, candidate in enumerate(plan[: get_settings().fallback_max_attempts]):
+        model, provider = load_target(candidate["model_id"])
+        try:
+            validate_gateway_provider(provider)
+        except HTTPException:
+            if index == 0:
+                raise
+            continue  # a misconfigured fallback is skipped (its incident is recorded)
+        targets.append((model, provider))
+    return targets
 
 
 def provider_api_key(provider_metadata: dict[str, Any]) -> str | None:
@@ -1126,6 +1567,17 @@ def azure_credential():
 
 @asynccontextmanager
 async def gateway_openai_client(provider: dict[str, Any]) -> AsyncIterator[AsyncOpenAI]:
+    """An OpenAI client for the provider, with the SDK's own retry and timeout.
+
+    The SDK retries connection errors, 408, 409, 429 and 5xx with exponential
+    backoff (LLM_ALPHA_GATEWAY_MAX_RETRIES); the circuit breaker only sees the
+    failure once those retries are spent.
+    """
+    settings = get_settings()
+    options = {
+        "max_retries": settings.gateway_max_retries,
+        "timeout": settings.gateway_timeout_seconds,
+    }
     if provider["kind"] == "azure-foundry":
         from azure.ai.projects.aio import AIProjectClient
 
@@ -1141,7 +1593,7 @@ async def gateway_openai_client(provider: dict[str, Any]) -> AsyncIterator[Async
         try:
             openai_client = project_client.get_openai_client()
             try:
-                yield openai_client
+                yield openai_client.with_options(**options)
             finally:
                 await openai_client.close()
         finally:
@@ -1157,7 +1609,7 @@ async def gateway_openai_client(provider: dict[str, Any]) -> AsyncIterator[Async
         raise HTTPException(503, "Provider base_url is not configured")
     api_key = provider_api_key(provider["metadata"]) or "no-key-required"
     async with AsyncOpenAI(
-        base_url=provider["base_url"], api_key=api_key
+        base_url=provider["base_url"], api_key=api_key, **options
     ) as openai_client:
         yield openai_client
 
@@ -1165,60 +1617,6 @@ async def gateway_openai_client(provider: dict[str, Any]) -> AsyncIterator[Async
 def gateway_model_name(model: dict[str, Any]) -> str:
     metadata = model["metadata"]
     return metadata.get("deployment") or metadata.get("model") or model["name"]
-
-
-def gateway_provider_error(
-    action: str, model: dict[str, Any], error: Exception
-) -> None:
-    evidence(
-        action,
-        "model",
-        model["id"],
-        "failure",
-        {"provider_id": model["provider_id"], "error": type(error).__name__},
-    )
-    if isinstance(error, ClientAuthenticationError):
-        # Same classification as /api/chat: the provider's credential is the problem.
-        incidents.record(
-            "provider",
-            model["provider_id"],
-            "credential",
-            message="Azure credential unavailable",
-            details={"model_id": model["id"], "error": type(error).__name__},
-        )
-    elif isinstance(error, CONNECTIVITY_ERRORS):
-        provider_unreachable(model["provider_id"])
-        incidents.record(
-            "provider",
-            model["provider_id"],
-            "connectivity",
-            message="Model provider could not be reached",
-            details={"model_id": model["id"], "error": type(error).__name__},
-        )
-    else:
-        incidents.record(
-            "model",
-            model["id"],
-            action,
-            message="Model provider request failed",
-            details={
-                "provider_id": model["provider_id"],
-                "error": type(error).__name__,
-                "status_code": getattr(error, "status_code", None),
-            },
-        )
-
-
-def gateway_success(action: str, model: dict[str, Any], **details: Any) -> None:
-    evidence(
-        action,
-        "model",
-        model["id"],
-        "success",
-        {"provider_id": model["provider_id"], **details},
-    )
-    incidents.resolve_component("model", model["id"], kinds=(action,))
-    provider_recovered(model["provider_id"])
 
 
 def validate_gateway_provider(provider: dict[str, Any]) -> None:
@@ -1254,8 +1652,59 @@ def validate_gateway_provider(provider: dict[str, Any]) -> None:
         raise
 
 
+async def gateway_call(
+    action: str,
+    requested: str,
+    targets: list[tuple[dict[str, Any], dict[str, Any]]],
+    body: dict[str, Any],
+    operation,
+    key: KeyContext | None,
+) -> JSONResponse:
+    """Call each target in turn until one succeeds (non-streaming)."""
+    attempts: list[dict[str, Any]] = []
+    last: BaseException | None = None
+    for model, provider in targets:
+        if not model_health.acquire(model["id"]):
+            attempts.append({"model_id": model["id"], "error": "cooling_down"})
+            continue
+        started = time.perf_counter()
+        try:
+            async with gateway_openai_client(provider) as openai_client:
+                response = await operation(
+                    openai_client, {**body, "model": gateway_model_name(model)}
+                )
+        except (ImportError, *PROVIDER_ERRORS) as exc:
+            failure = invocation_failed(action, model, exc, action)
+            attempts.append({"model_id": model["id"], "error": failure.kind})
+            last = exc
+            if not failure.fallback:
+                break
+            continue
+        latency_ms = round((time.perf_counter() - started) * 1000, 2)
+        invocation_succeeded(
+            action,
+            model,
+            latency_ms,
+            getattr(response, "usage", None),
+            key,
+            action,
+            attempts=attempts,
+        )
+        return JSONResponse(
+            response.model_dump(mode="json"), headers=served_by(requested, model, attempts)
+        )
+    if last is None:
+        raise HTTPException(503, "Every candidate model is cooling down")
+    if isinstance(last, ImportError):
+        raise HTTPException(503, "Provider dependency missing; see incidents") from last
+    raise HTTPException(
+        502, f"Model provider request failed: {type(last).__name__}"
+    ) from last
+
+
 @app.get("/v1/models")
-def gateway_models():
+def gateway_models(request: Request):
+    key: KeyContext | None = request.state.api_key
     with store.connect() as connection:
         rows = connection.execute(
             "SELECT m.id FROM models m JOIN providers p ON p.id=m.provider_id "
@@ -1266,55 +1715,67 @@ def gateway_models():
         "data": [
             {"id": row["id"], "object": "model", "created": 0, "owned_by": "llm-alpha"}
             for row in rows
+            if not key or key.allows(row["id"])
         ],
     }
 
 
+def sse_error(exc: BaseException) -> str:
+    error = json.dumps(
+        {
+            "type": "error",
+            "error": {"message": "Model provider request failed", "type": type(exc).__name__},
+        }
+    )
+    return f"event: error\ndata: {error}\n\n"
+
+
 @app.post("/v1/responses")
-async def gateway_responses(payload: GatewayResponsesRequest):
+async def gateway_responses(payload: GatewayResponsesRequest, request: Request):
     if payload.store:
         raise HTTPException(400, "The LLM_ALPHA gateway requires store=false")
-    model, provider = gateway_target(payload.model, "responses")
-    validate_gateway_provider(provider)
-    capabilities = set(json.loads(model["capabilities"] or "[]"))
-    if payload.stream and "streaming" not in capabilities:
-        raise HTTPException(409, "Registered model does not support streaming")
-    if payload.tools and "tool_calling" not in capabilities:
-        raise HTTPException(409, "Registered model does not support tool calling")
+    key: KeyContext | None = request.state.api_key
+    required = frozenset(
+        {"streaming"} if payload.stream else set()
+    ) | frozenset({"tool_calling"} if payload.tools else set())
+    targets = gateway_targets(payload.model, "responses", key, required)
+    body = payload.model_dump(mode="json", exclude_none=True)
 
-    request_body = payload.model_dump(mode="json", exclude_none=True)
-    request_body["model"] = gateway_model_name(model)
+    if not payload.stream:
+        return await gateway_call(
+            "gateway.responses",
+            payload.model,
+            targets,
+            body,
+            lambda client, request_body: client.responses.create(**request_body),
+            key,
+        )
 
-    if payload.stream:
-
-        async def event_stream():
-            def error_event(exc: Exception) -> str:
-                error = json.dumps(
-                    {
-                        "type": "error",
-                        "error": {
-                            "message": "Model provider request failed",
-                            "type": type(exc).__name__,
-                        },
-                    }
-                )
-                return f"event: error\ndata: {error}\n\n"
-
+    async def event_stream():
+        last: BaseException | None = None
+        for model, provider in targets:
+            if not model_health.acquire(model["id"]):
+                continue
+            started = time.perf_counter()
+            streamed = False
+            usage = None
             try:
                 async with gateway_openai_client(provider) as openai_client:
-                    stream = await openai_client.responses.create(**request_body)
+                    stream = await openai_client.responses.create(
+                        **{**body, "model": gateway_model_name(model)}
+                    )
                     async for event in stream:
+                        streamed = True
+                        if event.type == "response.completed":
+                            usage = getattr(getattr(event, "response", None), "usage", None)
                         yield f"event: {event.type}\ndata: {event.model_dump_json()}\n\n"
-                yield "data: [DONE]\n\n"
-                gateway_success("gateway.responses", model, stream=True)
-            except PROVIDER_ERRORS as exc:
-                gateway_provider_error("gateway.responses", model, exc)
-                yield error_event(exc)
-                yield "data: [DONE]\n\n"
-            except ImportError as exc:
-                dependency_incident(model["provider_id"], exc)
-                yield error_event(exc)
-                yield "data: [DONE]\n\n"
+            except (ImportError, *PROVIDER_ERRORS) as exc:
+                failure = invocation_failed("gateway.responses", model, exc, "gateway.responses")
+                last = exc
+                # Once events have been sent the client has a partial answer: stop.
+                if streamed or not failure.fallback:
+                    break
+                continue
             except Exception as exc:  # the response has started; report in-band
                 logger.exception("streaming gateway response failed")
                 incidents.record(
@@ -1325,46 +1786,33 @@ async def gateway_responses(payload: GatewayResponsesRequest):
                     message="Unhandled error while streaming",
                     details={"model_id": model["id"]},
                 )
-                yield error_event(exc)
-                yield "data: [DONE]\n\n"
+                last = exc
+                break
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            invocation_succeeded(
+                "gateway.responses", model, latency_ms, usage, key, "gateway.responses",
+                stream=True,
+            )
+            yield "data: [DONE]\n\n"
+            return
+        yield sse_error(last or RuntimeError("every candidate model is cooling down"))
+        yield "data: [DONE]\n\n"
 
-        return StreamingResponse(event_stream(), media_type="text/event-stream")
-
-    try:
-        async with gateway_openai_client(provider) as openai_client:
-            response = await openai_client.responses.create(**request_body)
-    except ImportError as exc:
-        raise dependency_incident(model["provider_id"], exc) from exc
-    except PROVIDER_ERRORS as exc:
-        gateway_provider_error("gateway.responses", model, exc)
-        raise HTTPException(
-            502, f"Model provider request failed: {type(exc).__name__}"
-        ) from exc
-
-    gateway_success("gateway.responses", model, stream=False)
-    return response.model_dump(mode="json")
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
 @app.post("/v1/embeddings")
-async def gateway_embeddings(payload: GatewayEmbeddingsRequest):
-    model, provider = gateway_target(payload.model, "embeddings")
-    validate_gateway_provider(provider)
-    request_body = payload.model_dump(mode="json", exclude_none=True)
-    request_body["model"] = gateway_model_name(model)
-
-    try:
-        async with gateway_openai_client(provider) as openai_client:
-            response = await openai_client.embeddings.create(**request_body)
-    except ImportError as exc:
-        raise dependency_incident(model["provider_id"], exc) from exc
-    except PROVIDER_ERRORS as exc:
-        gateway_provider_error("gateway.embeddings", model, exc)
-        raise HTTPException(
-            502, f"Model provider request failed: {type(exc).__name__}"
-        ) from exc
-
-    gateway_success("gateway.embeddings", model)
-    return response.model_dump(mode="json")
+async def gateway_embeddings(payload: GatewayEmbeddingsRequest, request: Request):
+    key: KeyContext | None = request.state.api_key
+    targets = gateway_targets(payload.model, "embeddings", key)
+    return await gateway_call(
+        "gateway.embeddings",
+        payload.model,
+        targets,
+        payload.model_dump(mode="json", exclude_none=True),
+        lambda client, request_body: client.embeddings.create(**request_body),
+        key,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1372,142 +1820,112 @@ async def gateway_embeddings(payload: GatewayEmbeddingsRequest):
 # ---------------------------------------------------------------------------
 
 
+async def invoke_chat(
+    model: dict[str, Any], provider: dict[str, Any], payload: ChatRequest
+) -> tuple[Any, Any]:
+    """One chat call to one model. Returns (result, usage) or raises."""
+    settings = get_settings()
+    provider_metadata = dict(provider["metadata"])
+    client_options = {
+        "timeout": settings.gateway_timeout_seconds,
+        # httpx retries failed connection attempts (not HTTP errors) itself.
+        "transport": httpx.AsyncHTTPTransport(retries=settings.gateway_max_retries),
+    }
+    if provider["kind"] == "azure-foundry":
+        endpoint = provider_metadata.get("agent_endpoint") or os.environ.get(
+            "FOUNDRY_AGENT_ENDPOINT"
+        )
+        if not endpoint:
+            raise HTTPException(
+                503, "Set provider metadata.agent_endpoint or FOUNDRY_AGENT_ENDPOINT"
+            )
+        try:
+            credential = azure_credential()
+            async with credential:
+                token = (await credential.get_token(FOUNDRY_SCOPE)).token
+        except ImportError as exc:
+            raise dependency_incident(provider["id"], exc) from exc
+        except (AzureError, ValueError) as exc:
+            raise CredentialUnavailable(
+                f"Azure credential unavailable: {type(exc).__name__}"
+            ) from exc
+        params = (
+            {} if "agent_session_id" in endpoint else {"agent_session_id": payload.session_id}
+        )
+        async with httpx.AsyncClient(**client_options) as client:
+            response = await client.post(
+                endpoint,
+                params=params,
+                headers={"Authorization": f"Bearer {token}"},
+                json={"message": payload.message, "model": model["id"]},
+            )
+            response.raise_for_status()
+        return {"protocol": "invocations", "body": response.text}, None
+
+    base_url = provider["base_url"]
+    if not base_url:
+        raise HTTPException(503, "Provider base_url is not configured")
+    if "api_key_env" not in provider_metadata and (
+        provider_metadata.get("auth_mode") != "none"
+    ):
+        provider_metadata["api_key_env"] = "OPENAI_API_KEY"
+    api_key = provider_api_key(provider_metadata)
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    async with httpx.AsyncClient(**client_options) as client:
+        response = await client.post(
+            f"{base_url.rstrip('/')}/chat/completions",
+            headers=headers,
+            json={
+                "model": model["metadata"].get("model", model["name"]),
+                "messages": [{"role": "user", "content": payload.message}],
+            },
+        )
+        response.raise_for_status()
+        result = response.json()
+    return result, result.get("usage") if isinstance(result, dict) else None
+
+
 @app.post("/api/chat")
 async def chat(payload: ChatRequest):
     route = route_model(RouteRequest(model_id=payload.model_id, task="chat"))
-    with store.connect() as connection:
-        model = connection.execute(
-            "SELECT * FROM models WHERE id=?", (route["model_id"],)
-        ).fetchone()
-        provider = connection.execute(
-            "SELECT * FROM providers WHERE id=?", (route["provider_id"],)
-        ).fetchone()
-    if not model or not provider:
-        raise HTTPException(404, "Selected model or provider disappeared")
-
-    provider_id = route["provider_id"]
-    model_id = route["model_id"]
-    provider_metadata = json.loads(provider["metadata"] or "{}")
-    model_metadata = json.loads(model["metadata"] or "{}")
-    started = time.perf_counter()
-
-    try:
-        if provider["kind"] == "azure-foundry":
-            endpoint = provider_metadata.get("agent_endpoint") or os.environ.get(
-                "FOUNDRY_AGENT_ENDPOINT"
-            )
-            if not endpoint:
-                raise HTTPException(
-                    503,
-                    "Set provider metadata.agent_endpoint or FOUNDRY_AGENT_ENDPOINT",
-                )
-            try:
-                credential = azure_credential()
-                async with credential:
-                    token = (await credential.get_token(FOUNDRY_SCOPE)).token
-            except ImportError as exc:
-                raise dependency_incident(provider_id, exc) from exc
-            except (AzureError, ValueError) as exc:
-                incidents.record(
-                    "provider",
-                    provider_id,
-                    "credential",
-                    message="Azure credential unavailable",
-                    details={"error": type(exc).__name__},
-                )
-                raise RuntimeError(
-                    f"Azure credential unavailable: {type(exc).__name__}"
-                ) from exc
-            params = (
-                {}
-                if "agent_session_id" in endpoint
-                else {"agent_session_id": payload.session_id}
-            )
-            async with httpx.AsyncClient(timeout=60) as client:
-                response = await client.post(
-                    endpoint,
-                    params=params,
-                    headers={"Authorization": f"Bearer {token}"},
-                    json={"message": payload.message, "model": model_id},
-                )
-                response.raise_for_status()
-                result = {"protocol": "invocations", "body": response.text}
-        else:
-            base_url = provider["base_url"]
-            if not base_url:
-                raise HTTPException(503, "Provider base_url is not configured")
-            if "api_key_env" not in provider_metadata and (
-                provider_metadata.get("auth_mode") != "none"
-            ):
-                provider_metadata["api_key_env"] = "OPENAI_API_KEY"
-            api_key = provider_api_key(provider_metadata)
-            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-            async with httpx.AsyncClient(timeout=60) as client:
-                response = await client.post(
-                    f"{base_url.rstrip('/')}/chat/completions",
-                    headers=headers,
-                    json={
-                        "model": model_metadata.get("model", model["name"]),
-                        "messages": [{"role": "user", "content": payload.message}],
-                    },
-                )
-                response.raise_for_status()
-                result = response.json()
-    except HTTPException as exc:
-        # dependency_incident() already recorded its own, more specific incident.
-        if exc.status_code == 503 and exc.__cause__ is None:
-            config_incident("provider", provider_id, exc)
-        raise
-    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-        error = type(exc).__name__
-        evidence(
-            "model.chat",
-            "model",
-            model_id,
-            "failure",
-            {"provider_id": provider_id, "error": error},
+    targets = [load_target(route["model_id"])]
+    for fallback_id in route.get("fallbacks", []):
+        targets.append(load_target(fallback_id))
+    attempts: list[dict[str, Any]] = []
+    last: BaseException | None = None
+    for model, provider in targets:
+        if not model_health.acquire(model["id"]):
+            attempts.append({"model_id": model["id"], "error": "cooling_down"})
+            continue
+        started = time.perf_counter()
+        try:
+            result, usage = await invoke_chat(model, provider, payload)
+        except (HTTPException, httpx.HTTPError, CredentialUnavailable, ValueError) as exc:
+            failure = invocation_failed("model.chat", model, exc, "chat")
+            attempts.append({"model_id": model["id"], "error": failure.kind})
+            last = exc
+            if not failure.fallback:
+                break
+            continue
+        latency_ms = round((time.perf_counter() - started) * 1000, 2)
+        metered = invocation_succeeded(
+            "model.chat", model, latency_ms, usage, None, "chat", attempts=attempts
         )
-        if isinstance(exc, httpx.TransportError):
-            provider_unreachable(provider_id)
-            incidents.record(
-                "provider",
-                provider_id,
-                "connectivity",
-                message="Model provider could not be reached",
-                details={"model_id": model_id, "error": error},
-            )
-        elif not isinstance(exc, RuntimeError):  # credential incidents are recorded above
-            incidents.record(
-                "model",
-                model_id,
-                "chat",
-                message="Model invocation failed",
-                details={
-                    "provider_id": provider_id,
-                    "error": error,
-                    "status_code": getattr(
-                        getattr(exc, "response", None), "status_code", None
-                    ),
-                },
-            )
-        raise HTTPException(502, f"Model invocation failed: {error}") from exc
-
-    latency_ms = round((time.perf_counter() - started) * 1000, 2)
-    incidents.resolve_component("model", model_id, kinds=("chat",))
-    provider_recovered(provider_id)
-    evidence(
-        "model.chat",
-        "model",
-        model_id,
-        "success",
-        {"provider_id": provider_id, "latency_ms": latency_ms},
-    )
-    return {
-        "model_id": model_id,
-        "provider_id": provider_id,
-        "latency_ms": latency_ms,
-        "result": result,
-    }
+        if model["id"] != route["model_id"]:
+            telemetry.fallbacks.add(1, {"requested": route["model_id"], "served": model["id"]})
+        return {
+            "model_id": model["id"],
+            "provider_id": model["provider_id"],
+            "latency_ms": latency_ms,
+            "attempts": attempts,
+            "usage": metered,
+            "result": result,
+        }
+    if isinstance(last, HTTPException):
+        raise last
+    if last is None:
+        raise HTTPException(503, "Every candidate model is cooling down")
+    raise HTTPException(502, f"Model invocation failed: {type(last).__name__}") from last
 
 
 # ---------------------------------------------------------------------------
@@ -1551,6 +1969,27 @@ def list_agents():
             row_dict(row)
             for row in connection.execute("SELECT * FROM agents ORDER BY name")
         ]
+
+
+@app.patch("/api/agents/{agent_id}")
+def update_agent(agent_id: str, payload: AgentUpdate):
+    with store.connect() as connection:
+        if payload.model_id:
+            require_exists(connection, "model", payload.model_id)
+        for tool_id in payload.tools or []:
+            require_exists(connection, "tool", tool_id)
+    return update_component("agent", agent_id, payload)
+
+
+@app.delete("/api/agents/{agent_id}")
+def delete_agent(agent_id: str):
+    return delete_component("agent", agent_id, {})
+
+
+def agents_using_tool(tool_id: str) -> list[str]:
+    return referencing_ids(
+        "SELECT a.id FROM agents a, json_each(a.tools) t WHERE t.value=?", tool_id
+    )
 
 
 def tool_allowed_hosts() -> set[str]:
@@ -1609,6 +2048,31 @@ def list_tools():
         ]
 
 
+@app.patch("/api/tools/{tool_id}")
+def update_tool(tool_id: str, payload: ToolUpdate):
+    if "endpoint" in payload.model_fields_set:
+        validate_tool_endpoint(payload.endpoint)
+    extra: dict[str, Any] = {}
+    if payload.metadata is not None:
+        # Approval is only granted through /approval and survives metadata edits.
+        current = json.loads(get_component("tool", tool_id)["metadata"] or "{}")
+        metadata = {
+            key: value
+            for key, value in payload.metadata.items()
+            if key not in {"approval", "require_approval"}
+        }
+        if "approval" in current:
+            metadata["approval"] = current["approval"]
+        extra["metadata"] = metadata
+    # A new endpoint no longer matches approval.endpoint, so execution needs re-approval.
+    return update_component("tool", tool_id, payload, extra)
+
+
+@app.delete("/api/tools/{tool_id}")
+def delete_tool(tool_id: str):
+    return delete_component("tool", tool_id, {"agents": agents_using_tool(tool_id)})
+
+
 @app.post("/api/tools/{tool_id}/approval")
 def approve_tool(tool_id: str, payload: ToolApproval):
     with store.connect() as connection:
@@ -1623,6 +2087,7 @@ def approve_tool(tool_id: str, payload: ToolApproval):
             "approver": payload.approver,
             "reason": payload.reason,
             "endpoint": tool["endpoint"],
+            "allowed_tools": payload.allowed_tools,
             "at": utcnow(),
         }
         connection.execute(
@@ -1634,9 +2099,17 @@ def approve_tool(tool_id: str, payload: ToolApproval):
         "tool",
         tool_id,
         "approved" if payload.approved else "rejected",
-        {"approver": payload.approver, "reason": payload.reason},
+        {
+            "approver": payload.approver,
+            "reason": payload.reason,
+            "allowed_tools": payload.allowed_tools,
+        },
     )
-    return {"id": tool_id, "approved": payload.approved}
+    return {
+        "id": tool_id,
+        "approved": payload.approved,
+        "allowed_tools": payload.allowed_tools,
+    }
 
 
 def parse_mcp_response(response: httpx.Response) -> Any:
@@ -1680,6 +2153,27 @@ async def execute_mcp_tool(tool_id: str, payload: MCPExecuteRequest):
     if not endpoint:
         raise HTTPException(409, "MCP endpoint is not configured")
     validate_tool_endpoint(endpoint)
+    if payload.agent_id:
+        agent = get_component("agent", payload.agent_id)
+        if tool_id not in json.loads(agent["tools"] or "[]"):
+            evidence(
+                "tool.execute", "tool", tool_id, "denied", {"agent_id": payload.agent_id}
+            )
+            raise HTTPException(403, f"Agent {payload.agent_id!r} may not use this tool")
+    allowed_tools = approval.get("allowed_tools")
+    if (
+        allowed_tools is not None
+        and payload.method == "tools/call"
+        and payload.params.get("name") not in allowed_tools
+    ):
+        evidence(
+            "tool.execute",
+            "tool",
+            tool_id,
+            "denied",
+            {"mcp_tool": payload.params.get("name"), "agent_id": payload.agent_id},
+        )
+        raise HTTPException(403, "This MCP tool is not in the approved allowed_tools")
 
     request_body = {
         "jsonrpc": "2.0",
@@ -1720,12 +2214,23 @@ async def execute_mcp_tool(tool_id: str, payload: MCPExecuteRequest):
         )
     else:
         incidents.resolve_component("tool", tool_id)
+    if (
+        allowed_tools is not None
+        and payload.method == "tools/list"
+        and isinstance(result, dict)
+        and isinstance((result.get("result") or {}).get("tools"), list)
+    ):
+        # Agents only see the MCP tools they are allowed to call.
+        result["result"]["tools"] = [
+            tool for tool in result["result"]["tools"]
+            if isinstance(tool, dict) and tool.get("name") in allowed_tools
+        ]
     evidence(
         "tool.execute",
         "tool",
         tool_id,
         "success",
-        {"http_status": response.status_code},
+        {"http_status": response.status_code, "agent_id": payload.agent_id},
     )
     return {"tool_id": tool_id, "rpc": result}
 
@@ -1801,6 +2306,73 @@ def list_tenants():
             row_dict(row)
             for row in connection.execute("SELECT * FROM tenants ORDER BY name")
         ]
+
+
+@app.patch("/api/tenants/{tenant_id}")
+def update_tenant(tenant_id: str, payload: TenantUpdate):
+    return update_component("tenant", tenant_id, payload)
+
+
+@app.delete("/api/tenants/{tenant_id}")
+def delete_tenant(tenant_id: str):
+    return delete_component(
+        "tenant",
+        tenant_id,
+        {
+            "entitlements": referencing_ids(
+                "SELECT id FROM entitlements WHERE tenant_id=?", tenant_id
+            ),
+            "api_keys": referencing_ids(
+                "SELECT id FROM api_keys WHERE tenant_id=?", tenant_id
+            ),
+        },
+    )
+
+
+@app.post("/api/tenants/{tenant_id}/keys")
+def issue_api_key(tenant_id: str, payload: ApiKeyCreate):
+    """Issue a gateway key for the tenant. The secret is returned only here."""
+    with store.connect() as connection:
+        require_exists(connection, "tenant", tenant_id)
+        for model_id in payload.allowed_models:
+            require_exists(connection, "model", model_id)
+    expires_at = None
+    if payload.expires_at:
+        expires = payload.expires_at
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        expires_at = expires.astimezone(timezone.utc).isoformat()
+    issued = api_keys.issue(
+        tenant_id,
+        payload.name,
+        allowed_models=payload.allowed_models,
+        rate_limit_rpm=payload.rate_limit_rpm,
+        budget_limit=payload.budget_limit,
+        budget_period=payload.budget_period,
+        expires_at=expires_at,
+    )
+    evidence(
+        "api_key.issue",
+        "tenant",
+        tenant_id,
+        "success",
+        {"key_id": issued["id"], "prefix": issued["prefix"]},
+    )
+    return issued
+
+
+@app.get("/api/tenants/{tenant_id}/keys")
+def list_api_keys(tenant_id: str):
+    get_component("tenant", tenant_id)
+    return api_keys.list(tenant_id)
+
+
+@app.delete("/api/keys/{key_id}")
+def revoke_api_key(key_id: str):
+    if not api_keys.revoke(key_id):
+        raise HTTPException(404, "Active API key not found")
+    evidence("api_key.revoke", "api_key", key_id, "success", {})
+    return {"id": key_id, "status": "revoked"}
 
 
 @app.post("/api/entitlements")
