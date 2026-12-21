@@ -2,6 +2,52 @@
 
 Local-first unified AI control plane for providers, models, agents, tools, sessions, knowledge, releases, and evidence.
 
+## Role
+
+LLM_ALPHA is an internal LLM control plane for a small or medium team (about 5–30 people), especially one that uses cloud models (such as Azure AI Foundry) alongside self-hosted ones (Ollama, vLLM). It is the single place to:
+
+- declare which providers, models, tools and agents the team uses;
+- route each request to an eligible model by task and privacy, keeping private data on local models;
+- record failures as incidents, skip unhealthy providers, and resolve incidents automatically when a provider recovers;
+- approve which tools agents may call, and keep an evidence log for audit.
+
+A typical setup:
+
+1. Applications call the OpenAI-compatible `/v1` gateway instead of each vendor directly.
+2. Sensitive requests use `privacy=private`, so they only reach local models.
+3. Agents in an IDE read the catalogue and knowledge base through the MCP server.
+4. Reviewers use the auditor role to read everything without changing anything.
+
+### Capabilities
+
+| Area | What it does |
+|---|---|
+| Catalogue | Register providers, models (capabilities, context window, cost per 1k tokens), tools, agents, tenants. Input is validated, and references between components must exist. |
+| Routing | `POST /api/route` picks a model by task (`chat`, `responses`, `embeddings`, `tool_calling`, `streaming`, `vision`), privacy and minimum context window. Unhealthy providers are skipped during a cooldown, then retried. |
+| Chat and gateway | `POST /api/chat` and the OpenAI-compatible `/v1` endpoints (models, chat completions, responses, embeddings, streaming). |
+| Incidents | Failures are recorded by component and kind, de-duplicated by occurrence count, and auto-resolved on recovery. A background loop rechecks unhealthy providers. |
+| Tools | MCP tools must be approved before `tools/list` or `tools/call` can run. |
+| Knowledge | Full-text search, accent-insensitive (Vietnamese without diacritics works) and with prefix matching. |
+| Tenants | Entitlements with expiry, usage records, cost estimates. |
+| Releases and evidence | Release records per component; an evidence log you can filter by component, action and result. |
+| Access | Operator, auditor and reader keys (see [Security](#security)). |
+| MCP server | Six read-only tools over the catalogue and knowledge base. |
+| CLI | `llm-alpha` health check. |
+
+### Not designed for (yet)
+
+- **Public multi-tenant gateway**: there is no rate limiting and no automatic per-tenant usage metering, and `/docs` is public.
+- **High-throughput proxy**: it runs as a single Python process on SQLite.
+- **Billing**: usage is recorded through the API, not metered by the gateway, and seeded models have no price.
+- **Semantic RAG**: knowledge search is keyword-based, with no vector embeddings.
+- **Agent runtime**: agents are registered and governed here, not executed.
+
+### Known gaps
+
+- There is no update or delete API for components yet, so test data and prices cannot be changed after registration.
+- Routing can still pick a provider that has an open credential incident, because its status stays `reachable`.
+- Without Azure credentials, a Foundry call takes about 25 seconds to fail, while the `DefaultAzureCredential` chain runs.
+
 ## Run
 
 ```bash
