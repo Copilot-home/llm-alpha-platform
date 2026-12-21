@@ -130,3 +130,8 @@ class UsageCreate(BaseModel):
     component_id: str | None = None
     units: float = 0
     metadata: dict = Field(default_factory=dict)
+
+
+class IncidentResolve(BaseModel):
+    resolution: str = Field(min_length=1)
+    resolved_by: str = "operator"

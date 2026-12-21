@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 from contextlib import asynccontextmanager
@@ -417,3 +418,214 @@ def test_inference_gateway_embeddings_requires_registered_capability(
         json={"model": "azure:gpt-5-4", "input": "hello"},
     )
     assert unsupported.status_code == 409
+
+
+# --- Regression tests: validation, security fixes, incident tracking ---------
+
+
+def test_duplicate_id_returns_conflict(client):
+    body = {"id": "dup", "name": "Dup", "kind": "openai-compatible"}
+    assert client.post("/api/providers", json=body).status_code == 200
+    duplicate = client.post("/api/providers", json=body)
+    assert duplicate.status_code == 409
+    assert "already exists" in duplicate.json()["detail"]
+
+
+def test_tool_cannot_be_registered_pre_approved(client):
+    assert (
+        client.post(
+            "/api/tools",
+            json={
+                "id": "sneaky",
+                "name": "Sneaky",
+                "kind": "mcp",
+                "endpoint": "http://127.0.0.1:9/mcp",
+                "metadata": {
+                    "approval": {"approved": True},
+                    "require_approval": False,
+                },
+            },
+        ).status_code
+        == 200
+    )
+    blocked = client.post("/api/tools/sneaky/execute", json={})
+    assert blocked.status_code == 403
+
+
+def test_tool_endpoint_must_be_http(client):
+    response = client.post(
+        "/api/tools",
+        json={"id": "bad", "name": "Bad", "kind": "mcp", "endpoint": "file:///etc"},
+    )
+    assert response.status_code == 422
+
+
+def test_knowledge_search_handles_special_characters(client):
+    client.post(
+        "/api/knowledge/documents",
+        json={
+            "id": "doc-gpt",
+            "knowledge_base_id": "kb-special",
+            "title": "Models",
+            "content": "gpt-5 handles routing",
+        },
+    )
+    for query in ['"', "gpt-5", "AND OR NOT", "(*)", ""]:
+        assert client.get("/api/knowledge/search", params={"q": query}).status_code == 200
+    hits = client.get("/api/knowledge/search", params={"q": "gpt-5"}).json()
+    assert [hit["id"] for hit in hits] == ["doc-gpt"]
+
+
+def test_knowledge_base_filter_applies_before_limit(client):
+    client.post(
+        "/api/knowledge/documents",
+        json={
+            "id": "target",
+            "knowledge_base_id": "kb-target",
+            "title": "beacon",
+            "content": "beacon",
+        },
+    )
+    for index in range(5):
+        client.post(
+            "/api/knowledge/documents",
+            json={
+                "id": f"noise-{index}",
+                "knowledge_base_id": "kb-noise",
+                "title": "beacon beacon",
+                "content": "beacon beacon beacon",
+            },
+        )
+    hits = client.get(
+        "/api/knowledge/search",
+        params={"q": "beacon", "knowledge_base_id": "kb-target", "limit": 2},
+    ).json()
+    assert [hit["id"] for hit in hits] == ["target"]
+
+
+def test_tests_get_an_isolated_database(client):
+    # Each fixture points LLM_ALPHA_DB at a fresh file; nothing from other tests.
+    assert client.get("/api/tools").json() == []
+
+
+def test_failed_tool_opens_incident_and_health_degrades(client):
+    client.post(
+        "/api/tools",
+        json={
+            "id": "down-tool",
+            "name": "Down",
+            "kind": "mcp",
+            "endpoint": "http://127.0.0.1:9/mcp",
+        },
+    )
+    client.post("/api/tools/down-tool/approval", json={"approved": True})
+    for _ in range(2):
+        assert client.post("/api/tools/down-tool/execute", json={}).status_code == 502
+
+    open_incidents = client.get("/api/incidents").json()
+    assert len(open_incidents) == 1
+    incident = open_incidents[0]
+    assert (incident["component_type"], incident["component_id"]) == (
+        "tool",
+        "down-tool",
+    )
+    assert incident["occurrences"] == 2
+
+    health = client.get("/health").json()
+    assert health["status"] == "degraded"
+    assert health["open_incidents"] == 1
+    summary = client.get("/api/incidents/summary").json()
+    assert summary["components_needing_attention"][0]["component_id"] == "down-tool"
+
+    resolved = client.post(
+        f"/api/incidents/{incident['id']}/resolve",
+        json={"resolution": "endpoint restarted", "resolved_by": "test"},
+    )
+    assert resolved.status_code == 200
+    assert resolved.json()["status"] == "resolved"
+    assert client.get("/health").json()["status"] == "healthy"
+
+
+def test_provider_incident_resolves_automatically_on_recovery(client, monkeypatch):
+    import importlib
+
+    platform = importlib.import_module("llm_alpha_platform.app")
+    client.post(
+        "/api/providers",
+        json={
+            "id": "flaky",
+            "name": "Flaky",
+            "kind": "openai-compatible",
+            "base_url": "http://127.0.0.1:9/v1",
+        },
+    )
+    assert client.post("/api/providers/flaky/health").json()["status"] == "unreachable"
+    assert client.get("/api/incidents", params={"component_type": "provider"}).json()
+
+    class Healthy:
+        status_code = 200
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url):
+            return Healthy()
+
+    monkeypatch.setattr(platform.httpx, "AsyncClient", FakeClient)
+    assert client.post("/api/providers/flaky/health").json()["status"] == "reachable"
+    assert client.get("/api/incidents", params={"component_type": "provider"}).json() == []
+    history = client.get(
+        "/api/incidents", params={"status": "all", "component_type": "provider"}
+    ).json()
+    assert history[0]["resolution"].startswith("auto")
+
+
+def test_gateway_misconfiguration_opens_provider_incident(client, monkeypatch):
+    monkeypatch.setenv("LLM_ALPHA_GATEWAY_KEY", "gateway-test-key")
+    monkeypatch.delenv("FOUNDRY_PROJECT_ENDPOINT", raising=False)
+    response = client.post(
+        "/v1/responses",
+        headers={"Authorization": "Bearer gateway-test-key"},
+        json={"model": "azure:gpt-5-4", "input": "hello"},
+    )
+    assert response.status_code == 503
+    incident = client.get("/api/incidents").json()[0]
+    assert incident["component_type"] == "provider"
+    assert incident["component_id"] == "azure-foundry"
+    assert incident["kind"] == "configuration"
+
+
+def test_unhandled_error_is_recorded_as_incident(client, monkeypatch):
+    import importlib
+
+    platform = importlib.import_module("llm_alpha_platform.app")
+
+    def broken(_payload):
+        raise ZeroDivisionError("boom")
+
+    monkeypatch.setattr(platform, "route_model", broken)
+    with TestClient(platform.app, raise_server_exceptions=False) as raw:
+        response = raw.post("/api/chat", json={"message": "hi"})
+        assert response.status_code == 500
+        assert response.json()["incident_id"]
+        incident = raw.get("/api/incidents").json()[0]
+        assert incident["component_type"] == "endpoint"
+        assert incident["component_id"] == "POST /api/chat"
+        assert incident["severity"] == "critical"
+        assert "boom" not in json.dumps(incident)
+
+
+def test_schema_migrations_are_applied(client):
+    import importlib
+
+    platform = importlib.import_module("llm_alpha_platform.app")
+    from llm_alpha_platform.store import MIGRATIONS
+
+    assert platform.store.schema_version == len(MIGRATIONS)

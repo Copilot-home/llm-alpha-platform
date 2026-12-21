@@ -2,8 +2,13 @@ services:
   llm-alpha:
     build: .
     ports:
-      - "18080:8080"
+      # Published on loopback only; set LLM_ALPHA_OPERATOR_KEY before exposing wider.
+      - "127.0.0.1:18080:8080"
+    environment:
+      LLM_ALPHA_OPERATOR_KEY: ${LLM_ALPHA_OPERATOR_KEY:-}
+      LLM_ALPHA_GATEWAY_KEY: ${LLM_ALPHA_GATEWAY_KEY:-}
     volumes:
       - llm-alpha-data:/data
+    restart: unless-stopped
 volumes:
   llm-alpha-data:

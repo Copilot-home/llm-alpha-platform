@@ -52,13 +52,30 @@ Set `LLM_ALPHA_OPERATOR_KEY` to protect `/api/*`. Optional role header:
 - `x-llm-alpha-role: auditor`
 - `x-llm-alpha-role: operator`
 
+MCP tools must be approved through `POST /api/tools/{id}/approval` before they can run; approval cannot be set when the tool is registered and is tied to the endpoint that was approved. Set `LLM_ALPHA_TOOL_ALLOWED_HOSTS` (comma-separated host names) to restrict which hosts tool endpoints may call.
+
+## Incidents
+
+When a component fails, the platform opens an incident on it automatically: providers (health checks, connectivity, credentials, configuration), models (gateway or chat failures), MCP tools, the PostgreSQL knowledge backend, observability, the database, and any endpoint that raises an unhandled error. Repeated failures of the same kind are folded into one incident with an `occurrences` count. When the component succeeds again, its incidents are resolved automatically.
+
+- `GET /api/incidents` lists open incidents (`?status=all` for history, `?component_type=provider` to filter).
+- `GET /api/incidents/summary` lists the components that need attention.
+- `POST /api/incidents/{id}/resolve` with `{"resolution": "...", "resolved_by": "..."}` closes one by hand.
+- `GET /health` reports `degraded` while any `error` or `critical` incident is open, and `503 unhealthy` if the database cannot be read.
+
+Unhandled errors return `500` with an `incident_id` and never include the exception text. Duplicate ids return `409`.
+
+## Data
+
+The SQLite database (`LLM_ALPHA_DB`, default `data/llm_alpha.db`) runs in WAL mode with foreign keys on. Schema changes are applied at startup as numbered migrations tracked in `PRAGMA user_version`. Evidence older than the newest `LLM_ALPHA_EVIDENCE_MAX_ROWS` rows (default `100000`, `0` disables pruning) is pruned at startup.
+
 ## MCP server
 
 ```bash
 python -m llm_alpha_platform.mcp_server
 ```
 
-The MCP server listens on `127.0.0.1:18082` by default using streamable HTTP.
+The MCP server listens on `127.0.0.1:18082` by default using streamable HTTP and calls the control plane at `LLM_ALPHA_URL` (default `http://127.0.0.1:8080`). It exposes read-only tools, including `llm_alpha_list_incidents`.
 
 Environment overrides:
 
@@ -71,6 +88,10 @@ Environment overrides:
 ```bash
 docker compose up --build
 ```
+
+The container runs as a non-root user, has a health check on `/health`, and is published on `127.0.0.1:18080` only. Set `LLM_ALPHA_OPERATOR_KEY` before publishing it more widely.
+
+The `/api/chat` Foundry agent endpoint comes from provider `metadata.agent_endpoint` or `FOUNDRY_AGENT_ENDPOINT`.
 
 ## Test
 

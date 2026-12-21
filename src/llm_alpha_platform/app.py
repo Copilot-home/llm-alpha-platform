@@ -1,6 +1,9 @@
 import hmac
 import json
+import logging
 import os
+import re
+import sqlite3
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -8,19 +11,22 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from azure.core.exceptions import AzureError
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
-from openai import APIError, AsyncOpenAI
+from openai import APIConnectionError, APIError, AsyncOpenAI
 
+from .incidents import IncidentTracker
 from .models import (
     AgentCreate,
     ChatRequest,
     EntitlementCreate,
     GatewayEmbeddingsRequest,
     GatewayResponsesRequest,
+    IncidentResolve,
     KnowledgeDocumentCreate,
     MCPExecuteRequest,
     ModelCreate,
@@ -34,6 +40,12 @@ from .models import (
 )
 from .store import Store
 
+logger = logging.getLogger("llm_alpha")
+
+PROVIDER_ERRORS = (APIError, AzureError, httpx.HTTPError)
+CONNECTIVITY_ERRORS = (APIConnectionError, httpx.TransportError)
+FOUNDRY_SCOPE = "https://ai.azure.com/.default"
+
 
 def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -43,8 +55,12 @@ def row_dict(row):
     return dict(row) if row else None
 
 
-DB_PATH = Path(__import__("os").environ.get("LLM_ALPHA_DB", "data/llm_alpha.db"))
-store = Store(DB_PATH)
+def db_path_from_env() -> Path:
+    return Path(os.environ.get("LLM_ALPHA_DB", "data/llm_alpha.db"))
+
+
+store = Store(db_path_from_env())
+incidents = IncidentTracker(store)
 
 
 def evidence(
@@ -54,124 +70,233 @@ def evidence(
     result: str,
     details=None,
 ):
+    """Append an audit record. Audit failures are logged, never raised."""
+    try:
+        with store.connect() as connection:
+            connection.execute(
+                "INSERT INTO evidence(id,action,component_type,component_id,result,details,created_at) VALUES(?,?,?,?,?,?,?)",
+                (
+                    str(uuid.uuid4()),
+                    action,
+                    component_type,
+                    component_id,
+                    result,
+                    json.dumps(details or {}, default=str),
+                    utcnow(),
+                ),
+            )
+    except sqlite3.Error:
+        logger.exception("could not record evidence for %s", action)
+
+
+def configure_observability() -> None:
+    appinsights_connection = os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING")
+    if not appinsights_connection:
+        return
+    try:
+        from azure.monitor.opentelemetry import configure_azure_monitor
+
+        configure_azure_monitor(connection_string=appinsights_connection)
+    except (ImportError, RuntimeError, ValueError) as exc:
+        evidence(
+            "observability.configure",
+            "platform",
+            "llm-alpha",
+            "failure",
+            {"error": type(exc).__name__},
+        )
+        incidents.record(
+            "platform",
+            "observability",
+            "configure",
+            severity="warning",
+            message="Azure Monitor exporter could not be configured",
+            details={"error": type(exc).__name__},
+        )
+    else:
+        evidence(
+            "observability.configure",
+            "platform",
+            "llm-alpha",
+            "success",
+            {"exporter": "azure-monitor"},
+        )
+        incidents.resolve_component("platform", "observability")
+
+
+def seed_defaults() -> None:
+    now = utcnow()
     with store.connect() as connection:
+        if connection.execute("SELECT 1 FROM providers LIMIT 1").fetchone():
+            return
         connection.execute(
-            "INSERT INTO evidence(id,action,component_type,component_id,result,details,created_at) VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO providers(id,name,kind,base_url,enabled,status,metadata,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
             (
-                str(uuid.uuid4()),
-                action,
-                component_type,
-                component_id,
-                result,
-                json.dumps(details or {}),
-                utcnow(),
+                "azure-foundry",
+                "Microsoft Foundry",
+                "azure-foundry",
+                "https://alpha-llm-resource.services.ai.azure.com",
+                1,
+                "historically_verified",
+                json.dumps(
+                    {
+                        "project": "alpha-llm-resource/alpha-llm",
+                        "agent": "alpha-super-copilot-router",
+                        "agent_version": "1",
+                        "agent_endpoint": "https://alpha-llm-resource.services.ai.azure.com/api/projects/alpha-llm/agents/alpha-super-copilot-router/endpoint/protocols/invocations?api-version=v1",
+                    }
+                ),
+                now,
+                now,
+            ),
+        )
+        for model_id, name, capabilities, deployment in (
+            (
+                "azure:gpt-5-4",
+                "gpt-5.4",
+                ["chat", "responses", "streaming", "tool_calling"],
+                "gpt-5-4",
+            ),
+            ("azure:phi-4", "Phi-4", ["chat", "responses", "streaming"], "Phi-4"),
+        ):
+            connection.execute(
+                "INSERT INTO models(id,name,provider_id,capabilities,context_window,enabled,status,metadata,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    model_id,
+                    name,
+                    "azure-foundry",
+                    json.dumps(capabilities),
+                    128000,
+                    1,
+                    "historically_verified",
+                    json.dumps({"deployment": deployment}),
+                    now,
+                    now,
+                ),
+            )
+        connection.execute(
+            "INSERT INTO agents(id,name,version,status,model_id,instructions,tools,metadata,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                "alpha-super-copilot-router",
+                "Alpha Super Copilot",
+                "1",
+                "active",
+                "azure:gpt-5-4",
+                "Private engineering and AI operations assistant.",
+                "[]",
+                json.dumps({"protocol": "invocations", "deployed": True}),
+                now,
+                now,
             ),
         )
 
 
-async def seed_defaults():
-    now = utcnow()
-    appinsights_connection = os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING")
-    if appinsights_connection:
-        try:
-            from azure.monitor.opentelemetry import configure_azure_monitor
-
-            configure_azure_monitor(connection_string=appinsights_connection)
-        except (ImportError, RuntimeError, ValueError) as exc:
-            evidence(
-                "observability.configure",
-                "platform",
-                "llm-alpha",
-                "failure",
-                {"error": type(exc).__name__},
-            )
-        else:
-            evidence(
-                "observability.configure",
-                "platform",
-                "llm-alpha",
-                "success",
-                {"exporter": "azure-monitor"},
-            )
-    with store.connect() as connection:
-        if not connection.execute("SELECT 1 FROM providers LIMIT 1").fetchone():
-            connection.execute(
-                "INSERT INTO providers(id,name,kind,base_url,enabled,status,metadata,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                (
-                    "azure-foundry",
-                    "Microsoft Foundry",
-                    "azure-foundry",
-                    "https://alpha-llm-resource.services.ai.azure.com",
-                    1,
-                    "historically_verified",
-                    json.dumps(
-                        {
-                            "project": "alpha-llm-resource/alpha-llm",
-                            "agent": "alpha-super-copilot-router",
-                            "agent_version": "1",
-                        }
-                    ),
-                    now,
-                    now,
-                ),
-            )
-            connection.execute(
-                "INSERT INTO models(id,name,provider_id,capabilities,context_window,enabled,status,metadata,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (
-                    "azure:gpt-5-4",
-                    "gpt-5.4",
-                    "azure-foundry",
-                    json.dumps(["chat", "responses", "streaming", "tool_calling"]),
-                    128000,
-                    1,
-                    "historically_verified",
-                    json.dumps({"deployment": "gpt-5-4"}),
-                    now,
-                    now,
-                ),
-            )
-            connection.execute(
-                "INSERT INTO models(id,name,provider_id,capabilities,context_window,enabled,status,metadata,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (
-                    "azure:phi-4",
-                    "Phi-4",
-                    "azure-foundry",
-                    json.dumps(["chat", "responses", "streaming"]),
-                    128000,
-                    1,
-                    "historically_verified",
-                    json.dumps({"deployment": "Phi-4"}),
-                    now,
-                    now,
-                ),
-            )
-            connection.execute(
-                "INSERT INTO agents(id,name,version,status,model_id,instructions,tools,metadata,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (
-                    "alpha-super-copilot-router",
-                    "Alpha Super Copilot",
-                    "1",
-                    "active",
-                    "azure:gpt-5-4",
-                    "Private engineering and AI operations assistant.",
-                    "[]",
-                    json.dumps({"protocol": "invocations", "deployed": True}),
-                    now,
-                    now,
-                ),
-            )
-    evidence(
-        "platform_startup", "platform", "llm-alpha", "success", {"db": str(DB_PATH)}
-    )
-
-
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    await seed_defaults()
+    db_path = db_path_from_env()
+    store.open(db_path)
+    seed_defaults()
+    configure_observability()
+    max_evidence = int(os.environ.get("LLM_ALPHA_EVIDENCE_MAX_ROWS", "100000"))
+    pruned = store.prune_evidence(max_evidence)
+    if not os.environ.get("LLM_ALPHA_OPERATOR_KEY"):
+        logger.warning(
+            "LLM_ALPHA_OPERATOR_KEY is not set: /api/* is open to anyone who can "
+            "reach this port. Only bind to 127.0.0.1 in this mode."
+        )
+    evidence(
+        "platform_startup",
+        "platform",
+        "llm-alpha",
+        "success",
+        {
+            "db": str(db_path),
+            "schema_version": store.schema_version,
+            "evidence_pruned": pruned,
+        },
+    )
     yield
 
 
 app = FastAPI(title="LLM_ALPHA Control Plane", version="0.1.0", lifespan=lifespan)
+
+
+# ---------------------------------------------------------------------------
+# Error handling: every failure is answered with JSON, and anything that is not
+# a client mistake opens an incident on the component that failed.
+# ---------------------------------------------------------------------------
+
+
+def route_label(request: Request) -> str:
+    route = request.scope.get("route")
+    return f"{request.method} {getattr(route, 'path', request.url.path)}"
+
+
+@app.exception_handler(sqlite3.IntegrityError)
+async def integrity_error_handler(_request: Request, exc: sqlite3.IntegrityError):
+    message = str(exc)
+    if "UNIQUE" in message or "PRIMARY KEY" in message:
+        detail = "A record with this id already exists"
+    elif "FOREIGN KEY" in message:
+        detail = "The record references a component that does not exist"
+    else:
+        detail = "The record violates a data constraint"
+    return JSONResponse(status_code=409, content={"detail": detail})
+
+
+@app.exception_handler(sqlite3.OperationalError)
+async def database_error_handler(request: Request, exc: sqlite3.OperationalError):
+    logger.exception("database error on %s", route_label(request))
+    incident_id = incidents.record(
+        "database",
+        "sqlite",
+        "operational_error",
+        severity="critical",
+        message="Database operation failed",
+        details={"route": route_label(request), "error": str(exc)[:200]},
+    )
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database unavailable", "incident_id": incident_id},
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_error_handler(request: Request, exc: Exception):
+    logger.exception("unhandled error on %s", route_label(request))
+    incident_id = incidents.record(
+        "endpoint",
+        route_label(request),
+        type(exc).__name__,
+        severity="critical",
+        message="Unhandled server error",
+    )
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error", "incident_id": incident_id},
+    )
+
+
+def config_incident(
+    component_type: str, component_id: str, exc: HTTPException
+) -> None:
+    incidents.record(
+        component_type,
+        component_id,
+        "configuration",
+        message=str(exc.detail),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
+
+
+def keys_match(supplied: str | None, expected: str) -> bool:
+    return supplied is not None and hmac.compare_digest(
+        supplied.encode(), expected.encode()
+    )
 
 
 @app.middleware("http")
@@ -195,7 +320,7 @@ async def operator_api_auth(request: Request, call_next):
         if (
             not separator
             or scheme.lower() != "bearer"
-            or not hmac.compare_digest(supplied_key, gateway_key)
+            or not keys_match(supplied_key, gateway_key)
         ):
             evidence(
                 "auth.denied",
@@ -220,8 +345,7 @@ async def operator_api_auth(request: Request, call_next):
 
     operator_key = os.environ.get("LLM_ALPHA_OPERATOR_KEY")
     if operator_key and request.url.path.startswith("/api/"):
-        supplied_key = request.headers.get("x-llm-alpha-key")
-        if supplied_key != operator_key:
+        if not keys_match(request.headers.get("x-llm-alpha-key"), operator_key):
             evidence(
                 "auth.denied",
                 "http",
@@ -266,24 +390,89 @@ async def operator_api_auth(request: Request, call_next):
     return await call_next(request)
 
 
+# ---------------------------------------------------------------------------
+# Health, metrics, incidents
+# ---------------------------------------------------------------------------
+
+
 @app.get("/health")
 def health():
-    with store.connect() as connection:
-        provider_count = connection.execute(
-            "SELECT COUNT(*) FROM providers"
-        ).fetchone()[0]
-        model_count = connection.execute("SELECT COUNT(*) FROM models").fetchone()[0]
-        agent_count = connection.execute("SELECT COUNT(*) FROM agents").fetchone()[0]
+    try:
+        with store.connect() as connection:
+            provider_count = connection.execute(
+                "SELECT COUNT(*) FROM providers"
+            ).fetchone()[0]
+            model_count = connection.execute("SELECT COUNT(*) FROM models").fetchone()[
+                0
+            ]
+            agent_count = connection.execute("SELECT COUNT(*) FROM agents").fetchone()[
+                0
+            ]
+        summary = incidents.summary()
+    except sqlite3.Error as exc:
+        logger.exception("health check could not read the database")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "database": "unavailable",
+                "error": type(exc).__name__,
+            },
+        )
+    by_severity = summary["by_severity"]
+    degraded = by_severity.get("error", 0) or by_severity.get("critical", 0)
     return {
-        "status": "healthy",
+        "status": "degraded" if degraded else "healthy",
         "providers": provider_count,
         "models": model_count,
         "agents": agent_count,
+        "open_incidents": summary["open"],
     }
+
+
+@app.get("/api/incidents")
+def list_incidents(
+    status: str | None = "open", component_type: str | None = None, limit: int = 100
+):
+    if status in ("", "all"):
+        status = None
+    return incidents.list(status=status, component_type=component_type, limit=limit)
+
+
+@app.get("/api/incidents/summary")
+def incident_summary():
+    return incidents.summary()
+
+
+@app.post("/api/incidents/{incident_id}/resolve")
+def resolve_incident(incident_id: str, payload: IncidentResolve):
+    incident = incidents.resolve(
+        incident_id, f"{payload.resolved_by}: {payload.resolution}"
+    )
+    if not incident:
+        raise HTTPException(404, "Incident not found")
+    evidence(
+        "incident.resolve",
+        incident["component_type"],
+        incident["component_id"],
+        "resolved",
+        {"incident_id": incident_id, "resolved_by": payload.resolved_by},
+    )
+    return incident
 
 
 @app.get("/api/metrics")
 def metrics():
+    tables = {
+        "providers": "providers",
+        "models": "models",
+        "agents": "agents",
+        "tools": "tools",
+        "sessions": "sessions",
+        "documents": "knowledge_documents",
+        "evidence": "evidence",
+        "releases": "releases",
+    }
     with store.connect() as connection:
         provider_status = [
             row_dict(row)
@@ -298,26 +487,10 @@ def metrics():
             )
         ]
         totals = {
-            "providers": connection.execute(
-                "SELECT COUNT(*) FROM providers"
-            ).fetchone()[0],
-            "models": connection.execute("SELECT COUNT(*) FROM models").fetchone()[0],
-            "agents": connection.execute("SELECT COUNT(*) FROM agents").fetchone()[0],
-            "tools": connection.execute("SELECT COUNT(*) FROM tools").fetchone()[0],
-            "sessions": connection.execute("SELECT COUNT(*) FROM sessions").fetchone()[
-                0
-            ],
-            "documents": connection.execute(
-                "SELECT COUNT(*) FROM knowledge_documents"
-            ).fetchone()[0],
-            "evidence": connection.execute("SELECT COUNT(*) FROM evidence").fetchone()[
-                0
-            ],
-            "releases": connection.execute("SELECT COUNT(*) FROM releases").fetchone()[
-                0
-            ],
+            name: connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for name, table in tables.items()
         }
-    evidence("metrics.read", "platform", "llm-alpha", "success", totals)
+    totals["open_incidents"] = incidents.summary()["open"]
     return {
         "totals": totals,
         "provider_status": provider_status,
@@ -345,9 +518,19 @@ def cost_estimate(model_id: str, input_tokens: int = 0, output_tokens: int = 0):
         ).fetchone()
     if not model:
         raise HTTPException(404, "Model not found")
-    cost_per_1k = json.loads(model["cost_per_1k"] or "{}")
-    input_rate = float(cost_per_1k.get("input", 0))
-    output_rate = float(cost_per_1k.get("output", 0))
+    try:
+        cost_per_1k = json.loads(model["cost_per_1k"] or "{}")
+        input_rate = float(cost_per_1k.get("input", 0))
+        output_rate = float(cost_per_1k.get("output", 0))
+    except (TypeError, ValueError, AttributeError):
+        incidents.record(
+            "model",
+            model_id,
+            "invalid_cost_config",
+            severity="warning",
+            message="cost_per_1k is not a valid {input, output} map",
+        )
+        raise HTTPException(422, "Model cost configuration is invalid")
     estimate = {
         "model_id": model_id,
         "input_tokens": input_tokens,
@@ -367,6 +550,11 @@ def cost_estimate(model_id: str, input_tokens: int = 0, output_tokens: int = 0):
         {"verified": estimate["verified"], "tokens": input_tokens + output_tokens},
     )
     return estimate
+
+
+# ---------------------------------------------------------------------------
+# Knowledge backends
+# ---------------------------------------------------------------------------
 
 
 @app.get("/api/knowledge/backends")
@@ -400,6 +588,12 @@ async def postgres_knowledge_health():
     try:
         import asyncpg
     except ImportError as exc:
+        incidents.record(
+            "knowledge_backend",
+            "postgresql",
+            "adapter_unavailable",
+            message="LLM_ALPHA_POSTGRES_DSN is set but asyncpg is not installed",
+        )
         return {
             "configured": True,
             "verified": False,
@@ -418,13 +612,20 @@ async def postgres_knowledge_health():
             )
         finally:
             await connection.close()
-    except (asyncpg.PostgresError, OSError) as exc:
+    except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
         evidence(
             "knowledge.postgres.health",
             "knowledge_backend",
             "postgresql",
             "unreachable",
             {"error": type(exc).__name__},
+        )
+        incidents.record(
+            "knowledge_backend",
+            "postgresql",
+            "unreachable",
+            message="PostgreSQL knowledge backend is unreachable",
+            details={"error": type(exc).__name__},
         )
         return {
             "configured": True,
@@ -433,6 +634,7 @@ async def postgres_knowledge_health():
             "error": type(exc).__name__,
         }
 
+    incidents.resolve_component("knowledge_backend", "postgresql")
     evidence(
         "knowledge.postgres.health",
         "knowledge_backend",
@@ -452,6 +654,11 @@ async def postgres_knowledge_health():
         "pgvector_available": pgvector,
         "pgvector_installed": pgvector_installed,
     }
+
+
+# ---------------------------------------------------------------------------
+# Providers and models
+# ---------------------------------------------------------------------------
 
 
 @app.post("/api/providers")
@@ -518,6 +725,21 @@ async def provider_health(provider_id: str):
         connection.execute(
             "UPDATE providers SET status=?,updated_at=? WHERE id=?",
             (status, utcnow(), provider_id),
+        )
+    if status in ("unreachable", "degraded"):
+        incidents.record(
+            "provider",
+            provider_id,
+            "health_check",
+            message=f"Provider health check: {status}",
+            details={"latency_ms": latency_ms, "error": error},
+        )
+    elif status in ("reachable", "auth_required"):
+        incidents.resolve_component(
+            "provider",
+            provider_id,
+            kinds=("health_check", "connectivity"),
+            resolution="auto: health check reachable",
         )
     evidence(
         "provider.health_check",
@@ -628,6 +850,11 @@ def route_model(payload: RouteRequest):
     }
 
 
+# ---------------------------------------------------------------------------
+# OpenAI-compatible inference gateway
+# ---------------------------------------------------------------------------
+
+
 def gateway_target(model_name: str, task: str) -> tuple[dict[str, Any], dict[str, Any]]:
     with store.connect() as connection:
         rows = connection.execute(
@@ -666,6 +893,7 @@ def gateway_target(model_name: str, task: str) -> tuple[dict[str, Any], dict[str
     model = dict(row)
     model["metadata"] = json.loads(model["metadata"] or "{}")
     provider = {
+        "id": row["provider_id"],
         "kind": row["kind"],
         "base_url": row["base_url"],
         "metadata": json.loads(row["provider_metadata"] or "{}"),
@@ -673,11 +901,45 @@ def gateway_target(model_name: str, task: str) -> tuple[dict[str, Any], dict[str
     return model, provider
 
 
+def provider_api_key(provider_metadata: dict[str, Any]) -> str | None:
+    """Return the provider API key, None for auth_mode='none', or raise 503."""
+    api_key_env = provider_metadata.get("api_key_env")
+    if api_key_env:
+        api_key = os.environ.get(api_key_env)
+        if not api_key:
+            raise HTTPException(
+                503, f"Provider API key environment variable {api_key_env} is not set"
+            )
+        return api_key
+    if provider_metadata.get("auth_mode") == "none":
+        return None
+    raise HTTPException(
+        503, "Configure provider metadata.api_key_env or auth_mode='none'"
+    )
+
+
+def azure_credential():
+    from azure.identity.aio import DefaultAzureCredential, ManagedIdentityCredential
+
+    auth_mode = os.environ.get("LLM_ALPHA_AZURE_AUTH_MODE", "default")
+    if auth_mode == "managed_identity":
+        client_id = os.environ.get("AZURE_CLIENT_ID")
+        return (
+            ManagedIdentityCredential(client_id=client_id)
+            if client_id
+            else ManagedIdentityCredential()
+        )
+    if auth_mode == "default":
+        return DefaultAzureCredential()
+    raise HTTPException(
+        503, "LLM_ALPHA_AZURE_AUTH_MODE must be default or managed_identity"
+    )
+
+
 @asynccontextmanager
 async def gateway_openai_client(provider: dict[str, Any]) -> AsyncIterator[AsyncOpenAI]:
     if provider["kind"] == "azure-foundry":
         from azure.ai.projects.aio import AIProjectClient
-        from azure.identity.aio import DefaultAzureCredential, ManagedIdentityCredential
 
         endpoint = provider["metadata"].get("project_endpoint") or os.environ.get(
             "FOUNDRY_PROJECT_ENDPOINT"
@@ -686,22 +948,7 @@ async def gateway_openai_client(provider: dict[str, Any]) -> AsyncIterator[Async
             raise HTTPException(
                 503, "FOUNDRY_PROJECT_ENDPOINT is required for Foundry model routing"
             )
-
-        auth_mode = os.environ.get("LLM_ALPHA_AZURE_AUTH_MODE", "default")
-        if auth_mode == "managed_identity":
-            client_id = os.environ.get("AZURE_CLIENT_ID")
-            credential = (
-                ManagedIdentityCredential(client_id=client_id)
-                if client_id
-                else ManagedIdentityCredential()
-            )
-        elif auth_mode == "default":
-            credential = DefaultAzureCredential()
-        else:
-            raise HTTPException(
-                503, "LLM_ALPHA_AZURE_AUTH_MODE must be default or managed_identity"
-            )
-
+        credential = azure_credential()
         project_client = AIProjectClient(endpoint=endpoint, credential=credential)
         try:
             openai_client = project_client.get_openai_client()
@@ -720,21 +967,7 @@ async def gateway_openai_client(provider: dict[str, Any]) -> AsyncIterator[Async
         )
     if not provider["base_url"]:
         raise HTTPException(503, "Provider base_url is not configured")
-
-    api_key_env = provider["metadata"].get("api_key_env")
-    if api_key_env:
-        api_key = os.environ.get(api_key_env)
-        if not api_key:
-            raise HTTPException(
-                503, f"Provider API key environment variable {api_key_env} is not set"
-            )
-    elif provider["metadata"].get("auth_mode") == "none":
-        api_key = "no-key-required"
-    else:
-        raise HTTPException(
-            503, "Configure provider metadata.api_key_env or auth_mode='none'"
-        )
-
+    api_key = provider_api_key(provider["metadata"]) or "no-key-required"
     async with AsyncOpenAI(
         base_url=provider["base_url"], api_key=api_key
     ) as openai_client:
@@ -756,41 +989,73 @@ def gateway_provider_error(
         "failure",
         {"provider_id": model["provider_id"], "error": type(error).__name__},
     )
+    if isinstance(error, CONNECTIVITY_ERRORS):
+        incidents.record(
+            "provider",
+            model["provider_id"],
+            "connectivity",
+            message="Model provider could not be reached",
+            details={"model_id": model["id"], "error": type(error).__name__},
+        )
+    else:
+        incidents.record(
+            "model",
+            model["id"],
+            action,
+            message="Model provider request failed",
+            details={
+                "provider_id": model["provider_id"],
+                "error": type(error).__name__,
+                "status_code": getattr(error, "status_code", None),
+            },
+        )
+
+
+def gateway_success(action: str, model: dict[str, Any], **details: Any) -> None:
+    evidence(
+        action,
+        "model",
+        model["id"],
+        "success",
+        {"provider_id": model["provider_id"], **details},
+    )
+    incidents.resolve_component("model", model["id"], kinds=(action,))
+    incidents.resolve_component(
+        "provider", model["provider_id"], kinds=("connectivity", "configuration")
+    )
 
 
 def validate_gateway_provider(provider: dict[str, Any]) -> None:
-    if provider["kind"] == "azure-foundry":
-        if not (
-            provider["metadata"].get("project_endpoint")
-            or os.environ.get("FOUNDRY_PROJECT_ENDPOINT")
-        ):
+    try:
+        if provider["kind"] == "azure-foundry":
+            if not (
+                provider["metadata"].get("project_endpoint")
+                or os.environ.get("FOUNDRY_PROJECT_ENDPOINT")
+            ):
+                raise HTTPException(
+                    503,
+                    "FOUNDRY_PROJECT_ENDPOINT is required for Foundry model routing",
+                )
+            if os.environ.get("LLM_ALPHA_AZURE_AUTH_MODE", "default") not in {
+                "default",
+                "managed_identity",
+            }:
+                raise HTTPException(
+                    503,
+                    "LLM_ALPHA_AZURE_AUTH_MODE must be default or managed_identity",
+                )
+            return
+        if provider["kind"] not in {"openai-compatible", "openai"}:
             raise HTTPException(
-                503, "FOUNDRY_PROJECT_ENDPOINT is required for Foundry model routing"
+                501, "Provider does not support the OpenAI inference gateway"
             )
-        if os.environ.get("LLM_ALPHA_AZURE_AUTH_MODE", "default") not in {
-            "default",
-            "managed_identity",
-        }:
-            raise HTTPException(
-                503, "LLM_ALPHA_AZURE_AUTH_MODE must be default or managed_identity"
-            )
-        return
-
-    if provider["kind"] not in {"openai-compatible", "openai"}:
-        raise HTTPException(
-            501, "Provider does not support the OpenAI inference gateway"
-        )
-    if not provider["base_url"]:
-        raise HTTPException(503, "Provider base_url is not configured")
-    api_key_env = provider["metadata"].get("api_key_env")
-    if api_key_env and not os.environ.get(api_key_env):
-        raise HTTPException(
-            503, f"Provider API key environment variable {api_key_env} is not set"
-        )
-    if not api_key_env and provider["metadata"].get("auth_mode") != "none":
-        raise HTTPException(
-            503, "Configure provider metadata.api_key_env or auth_mode='none'"
-        )
+        if not provider["base_url"]:
+            raise HTTPException(503, "Provider base_url is not configured")
+        provider_api_key(provider["metadata"])
+    except HTTPException as exc:
+        if exc.status_code == 503:
+            config_incident("provider", provider["id"], exc)
+        raise
 
 
 @app.get("/v1/models")
@@ -827,21 +1092,7 @@ async def gateway_responses(payload: GatewayResponsesRequest):
     if payload.stream:
 
         async def event_stream():
-            try:
-                async with gateway_openai_client(provider) as openai_client:
-                    stream = await openai_client.responses.create(**request_body)
-                    async for event in stream:
-                        yield f"event: {event.type}\ndata: {event.model_dump_json()}\n\n"
-                yield "data: [DONE]\n\n"
-                evidence(
-                    "gateway.responses",
-                    "model",
-                    model["id"],
-                    "success",
-                    {"provider_id": model["provider_id"], "stream": True},
-                )
-            except (APIError, AzureError, httpx.HTTPError) as exc:
-                gateway_provider_error("gateway.responses", model, exc)
+            def error_event(exc: Exception) -> str:
                 error = json.dumps(
                     {
                         "type": "error",
@@ -851,7 +1102,30 @@ async def gateway_responses(payload: GatewayResponsesRequest):
                         },
                     }
                 )
-                yield f"event: error\ndata: {error}\n\n"
+                return f"event: error\ndata: {error}\n\n"
+
+            try:
+                async with gateway_openai_client(provider) as openai_client:
+                    stream = await openai_client.responses.create(**request_body)
+                    async for event in stream:
+                        yield f"event: {event.type}\ndata: {event.model_dump_json()}\n\n"
+                yield "data: [DONE]\n\n"
+                gateway_success("gateway.responses", model, stream=True)
+            except PROVIDER_ERRORS as exc:
+                gateway_provider_error("gateway.responses", model, exc)
+                yield error_event(exc)
+                yield "data: [DONE]\n\n"
+            except Exception as exc:  # the response has started; report in-band
+                logger.exception("streaming gateway response failed")
+                incidents.record(
+                    "endpoint",
+                    "POST /v1/responses",
+                    type(exc).__name__,
+                    severity="critical",
+                    message="Unhandled error while streaming",
+                    details={"model_id": model["id"]},
+                )
+                yield error_event(exc)
                 yield "data: [DONE]\n\n"
 
         return StreamingResponse(event_stream(), media_type="text/event-stream")
@@ -859,19 +1133,13 @@ async def gateway_responses(payload: GatewayResponsesRequest):
     try:
         async with gateway_openai_client(provider) as openai_client:
             response = await openai_client.responses.create(**request_body)
-    except (APIError, AzureError, httpx.HTTPError) as exc:
+    except PROVIDER_ERRORS as exc:
         gateway_provider_error("gateway.responses", model, exc)
         raise HTTPException(
             502, f"Model provider request failed: {type(exc).__name__}"
         ) from exc
 
-    evidence(
-        "gateway.responses",
-        "model",
-        model["id"],
-        "success",
-        {"provider_id": model["provider_id"], "stream": False},
-    )
+    gateway_success("gateway.responses", model, stream=False)
     return response.model_dump(mode="json")
 
 
@@ -885,20 +1153,19 @@ async def gateway_embeddings(payload: GatewayEmbeddingsRequest):
     try:
         async with gateway_openai_client(provider) as openai_client:
             response = await openai_client.embeddings.create(**request_body)
-    except (APIError, AzureError, httpx.HTTPError) as exc:
+    except PROVIDER_ERRORS as exc:
         gateway_provider_error("gateway.embeddings", model, exc)
         raise HTTPException(
             502, f"Model provider request failed: {type(exc).__name__}"
         ) from exc
 
-    evidence(
-        "gateway.embeddings",
-        "model",
-        model["id"],
-        "success",
-        {"provider_id": model["provider_id"]},
-    )
+    gateway_success("gateway.embeddings", model)
     return response.model_dump(mode="json")
+
+
+# ---------------------------------------------------------------------------
+# Hosted agent chat
+# ---------------------------------------------------------------------------
 
 
 @app.post("/api/chat")
@@ -914,59 +1181,65 @@ async def chat(payload: ChatRequest):
     if not model or not provider:
         raise HTTPException(404, "Selected model or provider disappeared")
 
+    provider_id = route["provider_id"]
+    model_id = route["model_id"]
     provider_metadata = json.loads(provider["metadata"] or "{}")
     model_metadata = json.loads(model["metadata"] or "{}")
     started = time.perf_counter()
-    result = None
-    error = None
 
     try:
         if provider["kind"] == "azure-foundry":
-            endpoint = provider_metadata.get("agent_endpoint")
+            endpoint = provider_metadata.get("agent_endpoint") or os.environ.get(
+                "FOUNDRY_AGENT_ENDPOINT"
+            )
             if not endpoint:
-                endpoint = "https://alpha-llm-resource.services.ai.azure.com/api/projects/alpha-llm/agents/alpha-super-copilot-router/endpoint/protocols/invocations?api-version=v1"
-            try:
-                from azure.identity import DefaultAzureCredential
-
-                token = (
-                    DefaultAzureCredential()
-                    .get_token("https://ai.azure.com/.default")
-                    .token
+                raise HTTPException(
+                    503,
+                    "Set provider metadata.agent_endpoint or FOUNDRY_AGENT_ENDPOINT",
                 )
-            except Exception as exc:
+            try:
+                credential = azure_credential()
+                async with credential:
+                    token = (await credential.get_token(FOUNDRY_SCOPE)).token
+            except (AzureError, ValueError, ImportError) as exc:
+                incidents.record(
+                    "provider",
+                    provider_id,
+                    "credential",
+                    message="Azure credential unavailable",
+                    details={"error": type(exc).__name__},
+                )
                 raise RuntimeError(
                     f"Azure credential unavailable: {type(exc).__name__}"
                 ) from exc
+            params = (
+                {}
+                if "agent_session_id" in endpoint
+                else {"agent_session_id": payload.session_id}
+            )
             async with httpx.AsyncClient(timeout=60) as client:
                 response = await client.post(
-                    f"{endpoint}&agent_session_id={payload.session_id}"
-                    if "?" in endpoint and "agent_session_id" not in endpoint
-                    else f"{endpoint}?agent_session_id={payload.session_id}",
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Type": "application/json",
-                    },
-                    json={"message": payload.message, "model": route["model_id"]},
+                    endpoint,
+                    params=params,
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={"message": payload.message, "model": model_id},
                 )
                 response.raise_for_status()
                 result = {"protocol": "invocations", "body": response.text}
         else:
             base_url = provider["base_url"]
             if not base_url:
-                raise RuntimeError("Provider base_url is not configured")
-            api_key_env = provider_metadata.get("api_key_env", "OPENAI_API_KEY")
-            api_key = __import__("os").environ.get(api_key_env)
-            if not api_key:
-                raise RuntimeError(
-                    f"Missing runtime environment variable: {api_key_env}"
-                )
+                raise HTTPException(503, "Provider base_url is not configured")
+            if "api_key_env" not in provider_metadata and (
+                provider_metadata.get("auth_mode") != "none"
+            ):
+                provider_metadata["api_key_env"] = "OPENAI_API_KEY"
+            api_key = provider_api_key(provider_metadata)
+            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
             async with httpx.AsyncClient(timeout=60) as client:
                 response = await client.post(
                     f"{base_url.rstrip('/')}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                    },
+                    headers=headers,
                     json={
                         "model": model_metadata.get("model", model["name"]),
                         "messages": [{"role": "user", "content": payload.message}],
@@ -974,31 +1247,68 @@ async def chat(payload: ChatRequest):
                 )
                 response.raise_for_status()
                 result = response.json()
-    except (httpx.HTTPError, RuntimeError) as exc:
+    except HTTPException as exc:
+        if exc.status_code == 503:
+            config_incident("provider", provider_id, exc)
+        raise
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
         error = type(exc).__name__
         evidence(
             "model.chat",
             "model",
-            route["model_id"],
+            model_id,
             "failure",
-            {"provider_id": route["provider_id"], "error": error},
+            {"provider_id": provider_id, "error": error},
         )
-        raise HTTPException(502, f"Model invocation failed: {error}")
+        if isinstance(exc, httpx.TransportError):
+            incidents.record(
+                "provider",
+                provider_id,
+                "connectivity",
+                message="Model provider could not be reached",
+                details={"model_id": model_id, "error": error},
+            )
+        elif not isinstance(exc, RuntimeError):  # credential incidents are recorded above
+            incidents.record(
+                "model",
+                model_id,
+                "chat",
+                message="Model invocation failed",
+                details={
+                    "provider_id": provider_id,
+                    "error": error,
+                    "status_code": getattr(
+                        getattr(exc, "response", None), "status_code", None
+                    ),
+                },
+            )
+        raise HTTPException(502, f"Model invocation failed: {error}") from exc
 
     latency_ms = round((time.perf_counter() - started) * 1000, 2)
+    incidents.resolve_component("model", model_id, kinds=("chat",))
+    incidents.resolve_component(
+        "provider",
+        provider_id,
+        kinds=("credential", "connectivity", "configuration"),
+    )
     evidence(
         "model.chat",
         "model",
-        route["model_id"],
+        model_id,
         "success",
-        {"provider_id": route["provider_id"], "latency_ms": latency_ms},
+        {"provider_id": provider_id, "latency_ms": latency_ms},
     )
     return {
-        "model_id": route["model_id"],
-        "provider_id": route["provider_id"],
+        "model_id": model_id,
+        "provider_id": provider_id,
         "latency_ms": latency_ms,
         "result": result,
     }
+
+
+# ---------------------------------------------------------------------------
+# Agents and tools
+# ---------------------------------------------------------------------------
 
 
 @app.post("/api/agents")
@@ -1035,8 +1345,34 @@ def list_agents():
         ]
 
 
+def tool_allowed_hosts() -> set[str]:
+    raw = os.environ.get("LLM_ALPHA_TOOL_ALLOWED_HOSTS", "")
+    return {host.strip().lower() for host in raw.split(",") if host.strip()}
+
+
+def validate_tool_endpoint(endpoint: str | None) -> None:
+    if not endpoint:
+        return
+    parsed = urlparse(endpoint)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(422, "Tool endpoint must be an http(s) URL")
+    allowed = tool_allowed_hosts()
+    if allowed and parsed.hostname.lower() not in allowed:
+        raise HTTPException(
+            403, "Tool endpoint host is not in LLM_ALPHA_TOOL_ALLOWED_HOSTS"
+        )
+
+
 @app.post("/api/tools")
 def create_tool(payload: ToolCreate):
+    validate_tool_endpoint(payload.endpoint)
+    # Approval can only be granted through /approval. A client must not be able
+    # to register a tool that is pre-approved or exempt from approval.
+    metadata = {
+        key: value
+        for key, value in payload.metadata.items()
+        if key not in {"approval", "require_approval"}
+    }
     now = utcnow()
     with store.connect() as connection:
         connection.execute(
@@ -1047,7 +1383,7 @@ def create_tool(payload: ToolCreate):
                 payload.kind,
                 payload.endpoint,
                 "registered",
-                json.dumps(payload.metadata),
+                json.dumps(metadata),
                 now,
                 now,
             ),
@@ -1078,6 +1414,7 @@ def approve_tool(tool_id: str, payload: ToolApproval):
             "approved": payload.approved,
             "approver": payload.approver,
             "reason": payload.reason,
+            "endpoint": tool["endpoint"],
             "at": utcnow(),
         }
         connection.execute(
@@ -1107,12 +1444,13 @@ async def execute_mcp_tool(tool_id: str, payload: MCPExecuteRequest):
 
     metadata = json.loads(tool["metadata"] or "{}")
     approval = metadata.get("approval", {})
-    if metadata.get("require_approval", True) and not approval.get("approved"):
+    endpoint = tool["endpoint"]
+    if not approval.get("approved") or approval.get("endpoint") != endpoint:
         evidence("tool.execute", "tool", tool_id, "approval_required", {})
         raise HTTPException(403, "Human approval required")
-    endpoint = tool["endpoint"]
     if not endpoint:
         raise HTTPException(409, "MCP endpoint is not configured")
+    validate_tool_endpoint(endpoint)
 
     request_body = {
         "jsonrpc": "2.0",
@@ -1136,8 +1474,26 @@ async def execute_mcp_tool(tool_id: str, payload: MCPExecuteRequest):
         evidence(
             "tool.execute", "tool", tool_id, "failure", {"error": type(exc).__name__}
         )
+        incidents.record(
+            "tool",
+            tool_id,
+            "execute",
+            message="MCP tool execution failed",
+            details={"error": type(exc).__name__},
+        )
         raise HTTPException(502, f"MCP execution failed: {type(exc).__name__}") from exc
 
+    if isinstance(result, dict) and result.get("error"):
+        incidents.record(
+            "tool",
+            tool_id,
+            "rpc_error",
+            severity="warning",
+            message="MCP tool returned a JSON-RPC error",
+            details={"method": payload.method},
+        )
+    else:
+        incidents.resolve_component("tool", tool_id)
     evidence(
         "tool.execute",
         "tool",
@@ -1146,6 +1502,11 @@ async def execute_mcp_tool(tool_id: str, payload: MCPExecuteRequest):
         {"http_status": response.status_code},
     )
     return {"tool_id": tool_id, "rpc": result}
+
+
+# ---------------------------------------------------------------------------
+# Sessions, tenants, entitlements, usage
+# ---------------------------------------------------------------------------
 
 
 @app.post("/api/sessions")
@@ -1301,6 +1662,16 @@ def list_usage():
         ]
 
 
+# ---------------------------------------------------------------------------
+# Knowledge documents (SQLite FTS5)
+# ---------------------------------------------------------------------------
+
+
+def fts_query(text: str) -> str:
+    """Turn free text into a safe FTS5 query: every word quoted, all required."""
+    return " ".join(f'"{token}"' for token in re.findall(r"\w+", text))
+
+
 @app.post("/api/knowledge/documents")
 def ingest_document(payload: KnowledgeDocumentCreate):
     now = utcnow()
@@ -1333,15 +1704,22 @@ def ingest_document(payload: KnowledgeDocumentCreate):
 @app.get("/api/knowledge/search")
 def search_knowledge(q: str, knowledge_base_id: str | None = None, limit: int = 10):
     limit = max(1, min(limit, 100))
-    with store.connect() as connection:
-        rows = connection.execute(
+    match = fts_query(q)
+    rows = []
+    if match:
+        query = (
             "SELECT d.*, bm25(knowledge_fts) AS rank FROM knowledge_fts "
             "JOIN knowledge_documents d ON d.id=knowledge_fts.document_id "
-            "WHERE knowledge_fts MATCH ? ORDER BY rank LIMIT ?",
-            (q, limit),
-        ).fetchall()
-    if knowledge_base_id:
-        rows = [row for row in rows if row["knowledge_base_id"] == knowledge_base_id]
+            "WHERE knowledge_fts MATCH ?"
+        )
+        params: list[Any] = [match]
+        if knowledge_base_id:
+            query += " AND d.knowledge_base_id=?"
+            params.append(knowledge_base_id)
+        query += " ORDER BY rank LIMIT ?"
+        params.append(limit)
+        with store.connect() as connection:
+            rows = connection.execute(query, params).fetchall()
     evidence(
         "knowledge.search",
         "knowledge",
@@ -1359,6 +1737,11 @@ def search_knowledge(q: str, knowledge_base_id: str | None = None, limit: int = 
         }
         for row in rows
     ]
+
+
+# ---------------------------------------------------------------------------
+# Evidence and releases
+# ---------------------------------------------------------------------------
 
 
 @app.get("/api/evidence")
@@ -1422,4 +1805,5 @@ def operator_ui():
     <body><h1>LLM_ALPHA Control Plane</h1><div class="card"><a href="/docs">API documentation</a></div>
     <div class="card"><a href="/api/providers">Providers</a> | <a href="/api/models">Models</a> | <a href="/api/agents">Agents</a></div>
     <div class="card"><a href="/api/tools">Tools</a> | <a href="/api/sessions">Sessions</a> | <a href="/api/evidence">Evidence</a></div>
+    <div class="card"><a href="/api/incidents">Open incidents</a> | <a href="/api/incidents/summary">Components needing attention</a></div>
     <div class="card"><a href="/health">Health</a></div></body></html>"""

@@ -115,18 +115,75 @@ CREATE TABLE IF NOT EXISTS usage_records (
 );
 """
 
+# Each entry upgrades the database by one version. Never edit a released entry;
+# append a new one instead. PRAGMA user_version records the applied version.
+MIGRATIONS: list[str] = [
+    # 1: incident tracking and evidence indexes
+    """
+    CREATE TABLE IF NOT EXISTS incidents (
+        id TEXT PRIMARY KEY,
+        component_type TEXT NOT NULL,
+        component_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        severity TEXT NOT NULL DEFAULT 'error',
+        status TEXT NOT NULL DEFAULT 'open',
+        message TEXT,
+        details TEXT NOT NULL DEFAULT '{}',
+        occurrences INTEGER NOT NULL DEFAULT 1,
+        first_seen TEXT NOT NULL,
+        last_seen TEXT NOT NULL,
+        resolved_at TEXT,
+        resolution TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS incidents_open_unique
+        ON incidents(component_type, component_id, kind) WHERE status='open';
+    CREATE INDEX IF NOT EXISTS incidents_status ON incidents(status, last_seen);
+    CREATE INDEX IF NOT EXISTS evidence_created_at ON evidence(created_at);
+    CREATE INDEX IF NOT EXISTS knowledge_documents_kb
+        ON knowledge_documents(knowledge_base_id);
+    """,
+    # 2: keep the seeded Foundry agent endpoint in data instead of in code
+    """
+    UPDATE providers
+       SET metadata = json_set(metadata, '$.agent_endpoint',
+           'https://alpha-llm-resource.services.ai.azure.com/api/projects/alpha-llm/agents/alpha-super-copilot-router/endpoint/protocols/invocations?api-version=v1')
+     WHERE id = 'azure-foundry'
+       AND json_extract(metadata, '$.agent_endpoint') IS NULL
+       AND json_extract(metadata, '$.agent') = 'alpha-super-copilot-router';
+    """,
+]
+
 
 class Store:
     def __init__(self, db_path: str | Path):
+        self.open(db_path)
+
+    def open(self, db_path: str | Path) -> None:
         self.db_path = str(db_path)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(SCHEMA)
+            self._migrate(connection)
+
+    @staticmethod
+    def _migrate(connection: sqlite3.Connection) -> None:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        for index, script in enumerate(MIGRATIONS[version:], start=version + 1):
+            connection.executescript(script)
+            connection.execute(f"PRAGMA user_version={index}")
+
+    @property
+    def schema_version(self) -> int:
+        with self.connect() as connection:
+            return connection.execute("PRAGMA user_version").fetchone()[0]
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.db_path, timeout=5)
+        connection = sqlite3.connect(self.db_path, timeout=10)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=10000")
         try:
             yield connection
             connection.commit()
@@ -135,3 +192,14 @@ class Store:
             raise
         finally:
             connection.close()
+
+    def prune_evidence(self, max_rows: int) -> int:
+        if max_rows <= 0:
+            return 0
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM evidence WHERE id IN ("
+                "SELECT id FROM evidence ORDER BY created_at DESC LIMIT -1 OFFSET ?)",
+                (max_rows,),
+            )
+            return cursor.rowcount
