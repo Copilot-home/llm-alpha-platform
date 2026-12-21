@@ -15,7 +15,7 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
-from azure.core.exceptions import AzureError
+from azure.core.exceptions import AzureError, ClientAuthenticationError
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from openai import APIConnectionError, APIError, AsyncOpenAI
@@ -198,8 +198,7 @@ async def lifespan(_app: FastAPI):
     store.open(db_path)
     seed_defaults()
     configure_observability()
-    max_evidence = int(os.environ.get("LLM_ALPHA_EVIDENCE_MAX_ROWS", "100000"))
-    pruned = store.prune_evidence(max_evidence)
+    pruned = store.prune_evidence(evidence_max_rows())
     if not role_keys():
         logger.warning(
             "No LLM_ALPHA_*_KEY is set: /api/* is open to anyone who can "
@@ -308,6 +307,19 @@ def require_exists(
         f"SELECT 1 FROM {table} WHERE id=?", (component_id,)
     ).fetchone():
         raise HTTPException(404, f"{component_type.capitalize()} {component_id!r} not found")
+
+
+def dependency_incident(provider_id: str, exc: ImportError) -> HTTPException:
+    """A Python package the provider path needs is missing: a deployment bug."""
+    incidents.record(
+        "provider",
+        provider_id,
+        "dependency",
+        severity="critical",
+        message="A package required for this provider is not installed",
+        details={"error": str(exc)[:200]},
+    )
+    return HTTPException(503, "Provider dependency missing; see incidents")
 
 
 def config_incident(
@@ -900,12 +912,18 @@ async def recheck_unhealthy_providers() -> list[dict[str, Any]]:
 
 
 async def provider_health_loop(interval: float) -> None:
+    """Re-check unhealthy providers and keep the evidence table bounded."""
     while True:
         await asyncio.sleep(interval)
         try:
             await recheck_unhealthy_providers()
+            store.prune_evidence(evidence_max_rows())
         except Exception:
             logger.exception("provider health loop iteration failed")
+
+
+def evidence_max_rows() -> int:
+    return int(os.environ.get("LLM_ALPHA_EVIDENCE_MAX_ROWS", "100000"))
 
 
 @app.post("/api/providers/{provider_id}/health")
@@ -1159,7 +1177,16 @@ def gateway_provider_error(
         "failure",
         {"provider_id": model["provider_id"], "error": type(error).__name__},
     )
-    if isinstance(error, CONNECTIVITY_ERRORS):
+    if isinstance(error, ClientAuthenticationError):
+        # Same classification as /api/chat: the provider's credential is the problem.
+        incidents.record(
+            "provider",
+            model["provider_id"],
+            "credential",
+            message="Azure credential unavailable",
+            details={"model_id": model["id"], "error": type(error).__name__},
+        )
+    elif isinstance(error, CONNECTIVITY_ERRORS):
         provider_unreachable(model["provider_id"])
         incidents.record(
             "provider",
@@ -1284,6 +1311,10 @@ async def gateway_responses(payload: GatewayResponsesRequest):
                 gateway_provider_error("gateway.responses", model, exc)
                 yield error_event(exc)
                 yield "data: [DONE]\n\n"
+            except ImportError as exc:
+                dependency_incident(model["provider_id"], exc)
+                yield error_event(exc)
+                yield "data: [DONE]\n\n"
             except Exception as exc:  # the response has started; report in-band
                 logger.exception("streaming gateway response failed")
                 incidents.record(
@@ -1302,6 +1333,8 @@ async def gateway_responses(payload: GatewayResponsesRequest):
     try:
         async with gateway_openai_client(provider) as openai_client:
             response = await openai_client.responses.create(**request_body)
+    except ImportError as exc:
+        raise dependency_incident(model["provider_id"], exc) from exc
     except PROVIDER_ERRORS as exc:
         gateway_provider_error("gateway.responses", model, exc)
         raise HTTPException(
@@ -1322,6 +1355,8 @@ async def gateway_embeddings(payload: GatewayEmbeddingsRequest):
     try:
         async with gateway_openai_client(provider) as openai_client:
             response = await openai_client.embeddings.create(**request_body)
+    except ImportError as exc:
+        raise dependency_incident(model["provider_id"], exc) from exc
     except PROVIDER_ERRORS as exc:
         gateway_provider_error("gateway.embeddings", model, exc)
         raise HTTPException(
@@ -1370,7 +1405,9 @@ async def chat(payload: ChatRequest):
                 credential = azure_credential()
                 async with credential:
                     token = (await credential.get_token(FOUNDRY_SCOPE)).token
-            except (AzureError, ValueError, ImportError) as exc:
+            except ImportError as exc:
+                raise dependency_incident(provider_id, exc) from exc
+            except (AzureError, ValueError) as exc:
                 incidents.record(
                     "provider",
                     provider_id,
@@ -1417,7 +1454,8 @@ async def chat(payload: ChatRequest):
                 response.raise_for_status()
                 result = response.json()
     except HTTPException as exc:
-        if exc.status_code == 503:
+        # dependency_incident() already recorded its own, more specific incident.
+        if exc.status_code == 503 and exc.__cause__ is None:
             config_incident("provider", provider_id, exc)
         raise
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:

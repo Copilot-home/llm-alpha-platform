@@ -66,6 +66,7 @@ When a component fails, the platform opens an incident on it automatically: prov
 - `GET /api/incidents/summary` lists the components that need attention.
 - `POST /api/incidents/{id}/resolve` with `{"resolution": "...", "resolved_by": "..."}` closes one by hand.
 - Providers marked `unreachable` or `degraded` are skipped by routing for `LLM_ALPHA_PROVIDER_RETRY_SECONDS` (default `60`), then tried again; a successful request marks the provider `reachable` and closes its incidents. A background task re-checks unhealthy providers every `LLM_ALPHA_HEALTH_INTERVAL_SECONDS` (default `300`, `0` disables).
+- A missing Python package on a provider path (for example `aiohttp`, which the async Azure SDK needs) opens a `critical` `dependency` incident instead of being reported as a credential problem. Azure authentication failures open a provider `credential` incident from both `/api/chat` and `/v1/*`.
 - `GET /health` reports `degraded` while any `error` or `critical` incident is open, and `503 unhealthy` if the database cannot be read.
 
 Unhandled errors return `500` with an `incident_id` and never include the exception text. Duplicate ids return `409`, references to components that do not exist return `404`, and invalid input returns `422`. Resolving an incident that is already resolved returns `409`. `GET /api/evidence` can be filtered by `component_type`, `component_id`, `action` and `result`.
@@ -82,7 +83,7 @@ Provider `kind` is one of `azure-foundry`, `openai`, `openai-compatible`, `ollam
 
 ## Data
 
-The SQLite database (`LLM_ALPHA_DB`, default `data/llm_alpha.db`) runs in WAL mode with foreign keys on. Schema changes are applied at startup as numbered migrations tracked in `PRAGMA user_version`. Evidence older than the newest `LLM_ALPHA_EVIDENCE_MAX_ROWS` rows (default `100000`, `0` disables pruning) is pruned at startup.
+The SQLite database (`LLM_ALPHA_DB`, default `data/llm_alpha.db`) runs in WAL mode with foreign keys on. Schema changes are applied at startup as numbered migrations tracked in `PRAGMA user_version`. Evidence older than the newest `LLM_ALPHA_EVIDENCE_MAX_ROWS` rows (default `100000`, `0` disables pruning) is pruned at startup and on every background health-loop tick.
 
 ## MCP server
 

@@ -940,3 +940,79 @@ def test_mcp_sse_reply_is_decoded():
     assert parse_mcp_response(response)["result"] == {"ok": True}
     plain = httpx.Response(200, text="not json")
     assert parse_mcp_response(plain) == {"body": "not json"}
+
+
+# --- Regression tests from the component trace --------------------------------
+
+
+def test_missing_package_is_a_dependency_incident_not_credential(client, monkeypatch):
+    import importlib
+
+    platform = importlib.import_module("llm_alpha_platform.app")
+
+    def no_aiohttp():
+        raise ImportError("aiohttp package is not installed")
+
+    monkeypatch.setattr(platform, "azure_credential", no_aiohttp)
+    response = client.post("/api/chat", json={"message": "hi", "model_id": "azure:gpt-5-4"})
+    assert response.status_code == 503
+    kinds = {(i["kind"], i["severity"]) for i in client.get("/api/incidents").json()}
+    assert kinds == {("dependency", "critical")}
+
+
+def test_gateway_auth_failure_is_a_provider_credential_incident(client, monkeypatch):
+    import importlib
+
+    from azure.core.exceptions import ClientAuthenticationError
+
+    platform = importlib.import_module("llm_alpha_platform.app")
+    monkeypatch.setenv("LLM_ALPHA_GATEWAY_KEY", "gw")
+    monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", "https://foundry.example/api/projects/p")
+
+    class Responses:
+        async def create(self, **kwargs):
+            raise ClientAuthenticationError("no credential")
+
+    @asynccontextmanager
+    async def openai_client(_provider):
+        yield type("C", (), {"responses": Responses()})()
+
+    monkeypatch.setattr(platform, "gateway_openai_client", openai_client)
+    response = client.post(
+        "/v1/responses",
+        headers={"Authorization": "Bearer gw"},
+        json={"model": "azure:gpt-5-4", "input": "x"},
+    )
+    assert response.status_code == 502
+    incident = client.get("/api/incidents").json()[0]
+    assert (incident["component_type"], incident["component_id"], incident["kind"]) == (
+        "provider",
+        "azure-foundry",
+        "credential",
+    )
+
+
+@pytest.mark.asyncio
+async def test_health_loop_prunes_evidence(client, monkeypatch):
+    import asyncio
+    import importlib
+
+    platform = importlib.import_module("llm_alpha_platform.app")
+    for index in range(5):
+        client.post("/api/tenants", json={"id": f"t{index}", "name": "t"})
+    monkeypatch.setenv("LLM_ALPHA_EVIDENCE_MAX_ROWS", "2")
+    task = asyncio.create_task(platform.provider_health_loop(0.01))
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with platform.store.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM evidence").fetchone()[0] <= 2
+
+
+def test_cli_reports_unreachable_server(monkeypatch, capsys):
+    from llm_alpha_platform import cli
+
+    monkeypatch.setenv("LLM_ALPHA_URL", "http://127.0.0.1:9")
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    assert exit_info.value.code == 2
+    assert "cannot reach" in capsys.readouterr().err
