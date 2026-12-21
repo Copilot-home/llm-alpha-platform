@@ -5,12 +5,29 @@ Local-first unified AI control plane for providers, models, agents, tools, sessi
 ## Run
 
 ```bash
+python -m venv .venv
+source .venv/bin/activate
 python -m pip install -e .
-llm-alpha
 uvicorn llm_alpha_platform.app:app --host 127.0.0.1 --port 8080
 ```
 
 Open `http://127.0.0.1:8080/` and `http://127.0.0.1:8080/docs`.
+
+With the server running, check its health from another shell:
+
+```bash
+llm-alpha
+```
+
+`llm-alpha` calls `GET /health` on `LLM_ALPHA_URL` (default `http://127.0.0.1:8080`), so it fails if the server is not running.
+
+To run the server and the CLI from one terminal, start the server in the background:
+
+```bash
+uvicorn llm_alpha_platform.app:app --host 127.0.0.1 --port 8080 > server.log 2>&1 &
+llm-alpha
+kill %1
+```
 
 ## OpenAI-compatible inference gateway
 
@@ -58,6 +75,9 @@ docker compose up --build
 ## Test
 
 ```bash
+python -m pip install -e ".[dev]"
 python -m pytest
 python -m compileall -q src
 ```
+
+`/v1/*` returns `503 gateway_not_configured` until `LLM_ALPHA_GATEWAY_KEY` is set; this is expected.

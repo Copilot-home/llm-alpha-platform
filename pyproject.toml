@@ -16,6 +16,12 @@ dependencies = [
   "openai>=3.0.0,<4",
 ]
 
+[project.optional-dependencies]
+dev = [
+  "pytest>=8,<10",
+  "pytest-asyncio>=0.24,<2",
+]
+
 [project.scripts]
 llm-alpha = "llm_alpha_platform.cli:main"
 
