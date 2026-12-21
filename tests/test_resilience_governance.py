@@ -275,7 +275,8 @@ def test_tenant_key_meters_usage_and_enforces_budget(client, gateway):
 def test_tenant_key_rate_limit_allowed_models_and_revocation(client, gateway):
     key = issue(client, rate_limit_rpm=2, allowed_models=["m2"])
     headers = {"Authorization": f"Bearer {key['key']}"}
-    assert [m["id"] for m in client.get("/v1/models", headers=headers).json()["data"]] == ["m2"]
+    listed = client.get("/v1/models", headers=headers).json()["data"]
+    assert [m["id"] for m in listed if not m["id"].startswith("auto")] == ["m2"]
     denied = client.post("/v1/responses", headers=headers, json={"model": "m1", "input": "hi"})
     assert denied.status_code == 403
     limited = client.post("/v1/responses", headers=headers, json={"model": "m2", "input": "hi"})

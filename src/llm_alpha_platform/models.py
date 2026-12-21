@@ -197,6 +197,15 @@ class GatewayResponsesRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+class GatewayChatRequest(BaseModel):
+    model: str
+    messages: list[dict[str, Any]] = Field(min_length=1)
+    stream: bool = False
+    tools: list[dict[str, Any]] | None = None
+    stream_options: dict[str, Any] | None = None
+    model_config = ConfigDict(extra="allow")
+
+
 class GatewayEmbeddingsRequest(BaseModel):
     model: str
     input: str | list[str] | list[int] | list[list[int]]

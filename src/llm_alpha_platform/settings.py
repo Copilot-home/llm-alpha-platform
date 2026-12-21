@@ -4,6 +4,8 @@ Secrets (role keys, gateway key, provider API keys) are not here: they are read
 where they are used so that they never end up in a settings dump.
 """
 
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -27,6 +29,14 @@ class Settings(BaseSettings):
     fallback_max_attempts: int = Field(3, ge=1)
     gateway_max_retries: int = Field(2, ge=0)
     gateway_timeout_seconds: float = Field(60, gt=0)
+
+    # Virtual models ("auto", "auto-cheap", "auto-fast", "auto-private"): the
+    # gateway picks the model. "auto" ranks by this strategy, local first.
+    auto_strategy: Literal["priority", "cost", "latency"] = "cost"
+    auto_prefer_local: bool = True
+
+    # Browser clients (e.g. ChatCLI-Studio) calling /v1 directly. JSON list.
+    cors_origins: list[str] = ["*"]
 
 
 def get_settings() -> Settings:

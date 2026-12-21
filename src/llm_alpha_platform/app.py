@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 import httpx
 from azure.core.exceptions import AzureError
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from openai import APIError, AsyncOpenAI
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
@@ -31,6 +32,7 @@ from .models import (
     ApiKeyCreate,
     ChatRequest,
     EntitlementCreate,
+    GatewayChatRequest,
     GatewayEmbeddingsRequest,
     GatewayResponsesRequest,
     IncidentResolve,
@@ -498,6 +500,17 @@ async def operator_api_auth(request: Request, call_next):
             )
             return JSONResponse(status_code=403, content={"detail": denied})
     return await call_next(request)
+
+
+# Added after the auth middleware so it wraps it: browser preflights are
+# answered before authentication, and error responses still carry CORS headers.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=get_settings().cors_origins,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["x-llm-alpha-model", "x-llm-alpha-attempts", "Retry-After"],
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1485,7 +1498,23 @@ def gateway_targets(
     key: KeyContext | None,
     required: frozenset[str] = frozenset(),
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
-    """The requested model and its eligible fallbacks, each with its provider."""
+    """The requested model and its eligible fallbacks, each with its provider.
+
+    A virtual model name ("auto", ...) lets the gateway choose: every model
+    with the needed capabilities is ranked by plan_route.
+    """
+    if model_name in VIRTUAL_MODELS:
+        plan = plan_route(
+            virtual_route(model_name, task), required=required, allowed=key
+        )
+        if not plan:
+            needed = ", ".join(sorted({task, *required}))
+            raise HTTPException(503, f"No available model supports {needed}")
+        # Nobody named these candidates: skip misconfigured ones instead of failing.
+        targets = gateway_target_list(plan, strict=False)
+        if not targets:
+            raise HTTPException(503, "No configured model is available; see incidents")
+        return targets
     with store.connect() as connection:
         rows = connection.execute(
             "SELECT m.* FROM models m JOIN providers p ON p.id=m.provider_id "
@@ -1517,13 +1546,44 @@ def gateway_targets(
     )
     if not plan:
         raise HTTPException(503, "Registered model provider is unavailable")
+    return gateway_target_list(plan)
+
+
+VIRTUAL_MODELS = {
+    "auto": "ranked by LLM_ALPHA_AUTO_STRATEGY, local models first",
+    "auto-cheap": "cheapest priced model first",
+    "auto-fast": "lowest measured latency first",
+    "auto-private": "local or private providers only",
+}
+
+
+def virtual_route(name: str, task: str) -> RouteRequest:
+    settings = get_settings()
+    return RouteRequest(
+        task=task,
+        strategy={"auto-cheap": "cost", "auto-fast": "latency"}.get(
+            name, settings.auto_strategy
+        ),
+        privacy="private" if name == "auto-private" else "standard",
+        prefer_local=settings.auto_prefer_local and name in {"auto", "auto-private"},
+    )
+
+
+def gateway_target_list(
+    plan: list[dict[str, Any]], strict: bool = True
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Load and validate the planned targets.
+
+    strict: a misconfigured first target is the caller's explicit choice, so
+    its error is raised; later ones (fallbacks) are skipped.
+    """
     targets = []
     for index, candidate in enumerate(plan[: get_settings().fallback_max_attempts]):
         model, provider = load_target(candidate["model_id"])
         try:
             validate_gateway_provider(provider)
         except HTTPException:
-            if index == 0:
+            if strict and index == 0:
                 raise
             continue  # a misconfigured fallback is skipped (its incident is recorded)
         targets.append((model, provider))
@@ -1710,9 +1770,15 @@ def gateway_models(request: Request):
             "SELECT m.id FROM models m JOIN providers p ON p.id=m.provider_id "
             "WHERE m.enabled=1 AND p.enabled=1 ORDER BY m.id"
         ).fetchall()
+    virtual = [
+        {"id": name, "object": "model", "created": 0, "owned_by": "llm-alpha",
+         "description": description}
+        for name, description in VIRTUAL_MODELS.items()
+    ]
     return {
         "object": "list",
-        "data": [
+        "data": virtual
+        + [
             {"id": row["id"], "object": "model", "created": 0, "owned_by": "llm-alpha"}
             for row in rows
             if not key or key.allows(row["id"])
@@ -1751,6 +1817,36 @@ async def gateway_responses(payload: GatewayResponsesRequest, request: Request):
             key,
         )
 
+    return gateway_stream(
+        "gateway.responses",
+        "POST /v1/responses",
+        targets,
+        body,
+        lambda client, request_body: client.responses.create(**request_body),
+        lambda event: f"event: {event.type}\ndata: {event.model_dump_json()}\n\n",
+        lambda event: getattr(getattr(event, "response", None), "usage", None)
+        if event.type == "response.completed"
+        else None,
+        key,
+    )
+
+
+def gateway_stream(
+    action: str,
+    endpoint: str,
+    targets: list[tuple[dict[str, Any], dict[str, Any]]],
+    body: dict[str, Any],
+    operation,
+    render,
+    usage_of,
+    key: KeyContext | None,
+) -> StreamingResponse:
+    """Stream from the first target that answers, as server-sent events.
+
+    Falling back is only possible before the first event: once the client has
+    part of an answer, a failure ends the stream with an in-band error.
+    """
+
     async def event_stream():
         last: BaseException | None = None
         for model, provider in targets:
@@ -1761,18 +1857,16 @@ async def gateway_responses(payload: GatewayResponsesRequest, request: Request):
             usage = None
             try:
                 async with gateway_openai_client(provider) as openai_client:
-                    stream = await openai_client.responses.create(
-                        **{**body, "model": gateway_model_name(model)}
+                    stream = await operation(
+                        openai_client, {**body, "model": gateway_model_name(model)}
                     )
                     async for event in stream:
                         streamed = True
-                        if event.type == "response.completed":
-                            usage = getattr(getattr(event, "response", None), "usage", None)
-                        yield f"event: {event.type}\ndata: {event.model_dump_json()}\n\n"
+                        usage = usage_of(event) or usage
+                        yield render(event)
             except (ImportError, *PROVIDER_ERRORS) as exc:
-                failure = invocation_failed("gateway.responses", model, exc, "gateway.responses")
+                failure = invocation_failed(action, model, exc, action)
                 last = exc
-                # Once events have been sent the client has a partial answer: stop.
                 if streamed or not failure.fallback:
                     break
                 continue
@@ -1780,7 +1874,7 @@ async def gateway_responses(payload: GatewayResponsesRequest, request: Request):
                 logger.exception("streaming gateway response failed")
                 incidents.record(
                     "endpoint",
-                    "POST /v1/responses",
+                    endpoint,
                     type(exc).__name__,
                     severity="critical",
                     message="Unhandled error while streaming",
@@ -1789,16 +1883,60 @@ async def gateway_responses(payload: GatewayResponsesRequest, request: Request):
                 last = exc
                 break
             latency_ms = round((time.perf_counter() - started) * 1000, 2)
-            invocation_succeeded(
-                "gateway.responses", model, latency_ms, usage, key, "gateway.responses",
-                stream=True,
-            )
+            invocation_succeeded(action, model, latency_ms, usage, key, action, stream=True)
             yield "data: [DONE]\n\n"
             return
         yield sse_error(last or RuntimeError("every candidate model is cooling down"))
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+def chat_requirements(payload: GatewayChatRequest) -> frozenset[str]:
+    """Capabilities a chat request needs beyond "chat"."""
+    required = set()
+    if payload.stream:
+        required.add("streaming")
+    if payload.tools:
+        required.add("tool_calling")
+    for message in payload.messages:
+        content = message.get("content")
+        if isinstance(content, list) and any(
+            isinstance(part, dict) and part.get("type") in {"image_url", "input_image"}
+            for part in content
+        ):
+            required.add("vision")
+            break
+    return frozenset(required)
+
+
+@app.post("/v1/chat/completions")
+async def gateway_chat_completions(payload: GatewayChatRequest, request: Request):
+    key: KeyContext | None = request.state.api_key
+    targets = gateway_targets(payload.model, "chat", key, chat_requirements(payload))
+    body = payload.model_dump(mode="json", exclude_none=True)
+
+    if not payload.stream:
+        return await gateway_call(
+            "gateway.chat",
+            payload.model,
+            targets,
+            body,
+            lambda client, request_body: client.chat.completions.create(**request_body),
+            key,
+        )
+    # Ask for a final usage chunk so streamed calls are metered too.
+    body["stream_options"] = {"include_usage": True, **(payload.stream_options or {})}
+    return gateway_stream(
+        "gateway.chat",
+        "POST /v1/chat/completions",
+        targets,
+        body,
+        lambda client, request_body: client.chat.completions.create(**request_body),
+        lambda chunk: f"data: {chunk.model_dump_json(exclude_none=True)}\n\n",
+        lambda chunk: getattr(chunk, "usage", None),
+        key,
+    )
 
 
 @app.post("/v1/embeddings")

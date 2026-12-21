@@ -79,7 +79,7 @@ kill %1
 
 ## OpenAI-compatible inference gateway
 
-The control plane exposes `GET /v1/models`, `POST /v1/responses`, and `POST /v1/embeddings` for applications such as the Azure AI Search RAG sample. This gateway routes directly to registered model deployments; it is separate from `/api/chat`, which invokes the hosted Foundry agent.
+The control plane exposes `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, and `POST /v1/embeddings` for applications such as the Azure AI Search RAG sample or browser clients like ChatCLI-Studio (point their OpenAI `baseUrl` at `http://<host>:8080/v1`). This gateway routes directly to registered model deployments; it is separate from `/api/chat`, which invokes the hosted Foundry agent.
 
 The gateway accepts an `Authorization: Bearer` token that is either the shared `LLM_ALPHA_GATEWAY_KEY` or a tenant key (below). It does not accept `LLM_ALPHA_OPERATOR_KEY`; keep every key in a secret store and never commit it. Until one of them exists, `/v1/*` returns `503 gateway_not_configured`.
 
@@ -100,12 +100,37 @@ The response contains the secret (`llma_...`) once; only its SHA-256 is stored. 
 
 Every successful call that reports token usage, from `/v1/*` or `/api/chat`, writes a usage record with its tokens and cost (from the model's `cost_per_1k`), the tenant and the key. The shared gateway key is not tied to a tenant, so its usage is recorded without one.
 
+### Virtual models
+
+Instead of a registered model, a client may ask for a virtual model and let the gateway choose among every model with the needed capabilities:
+
+| Model | Ranking |
+|---|---|
+| `auto` | `LLM_ALPHA_AUTO_STRATEGY` (default `cost`), local providers first |
+| `auto-cheap` | cheapest `cost_per_1k` first (unpriced models last) |
+| `auto-fast` | lowest measured latency first |
+| `auto-private` | local or `metadata.private` providers only, never cloud |
+
+Candidates that are cooling down or misconfigured are skipped; the next ones are fallbacks. Give a local model a `cost_per_1k` of `0` so cost ranking prefers it. `/v1/models` lists the virtual models first.
+
+To serve a machine running Ollama or LM Studio behind an OpenAI-compatible bridge, register it as a provider and its models with their capabilities:
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/providers -H 'Content-Type: application/json' -d \
+  '{"id":"titan","name":"Titan GT77","kind":"openai-compatible","base_url":"https://<tunnel>/v1","metadata":{"auth_mode":"none","local":true}}'
+curl -X POST http://127.0.0.1:8080/api/models -H 'Content-Type: application/json' -d \
+  '{"id":"gemma4-agent-32k","name":"gemma4-agent-32k","provider_id":"titan","capabilities":["chat","streaming","tool_calling"],"cost_per_1k":{"input":0,"output":0,"currency":"USD"}}'
+```
+
+`metadata.local: true` marks a remote URL (a tunnel) as local hardware for `auto` and `auto-private`. When the machine is off, its breaker opens and `auto` falls back to the next model.
+
 ### Fallback and responses
 
 A model's `metadata.fallbacks` (a list of model ids) is tried in order when the model fails with an error another model could avoid: rate limit, server error, timeout, connectivity, credential, missing configuration. Client errors (400, 404, 422) are returned at once. Fallbacks must have the same capabilities, respect `privacy`, and be allowed for the key; at most `LLM_ALPHA_FALLBACK_MAX_ATTEMPTS` models are tried. The `x-llm-alpha-model` response header names the model that answered and `x-llm-alpha-attempts` how many were tried. A stream falls back only before its first event.
 
 Only registered models with the required capabilities are eligible:
 
+- Chat completions: `chat`; add `streaming` for streamed requests, `tool_calling` for `tools`, and `vision` when a message has an `image_url` part. Streamed calls request a final usage chunk (`stream_options.include_usage`) so they are metered.
 - Responses: `responses`; add `streaming` for streamed requests and `tool_calling` for function tools.
 - Embeddings: `embeddings`.
 
@@ -188,6 +213,9 @@ Tunables are read from the environment on every request (pydantic-settings), so 
 | `LLM_ALPHA_FALLBACK_MAX_ATTEMPTS` | `3` | models tried per request |
 | `LLM_ALPHA_GATEWAY_MAX_RETRIES` | `2` | SDK retries per model call |
 | `LLM_ALPHA_GATEWAY_TIMEOUT_SECONDS` | `60` | timeout per model call |
+| `LLM_ALPHA_AUTO_STRATEGY` | `cost` | ranking for the `auto` virtual model (`priority`, `cost`, `latency`) |
+| `LLM_ALPHA_AUTO_PREFER_LOCAL` | `true` | `auto` tries local providers first |
+| `LLM_ALPHA_CORS_ORIGINS` | `["*"]` | browser origins allowed to call the API (JSON list) |
 
 ## Telemetry
 
