@@ -46,11 +46,15 @@ The gateway forces Responses `store=false`. Embedding requests require a separat
 
 ## Security
 
-Set `LLM_ALPHA_OPERATOR_KEY` to protect `/api/*`. Optional role header:
+Setting any role key protects `/api/*`; send the key as `x-llm-alpha-key`. The key decides the role:
 
-- `x-llm-alpha-role: reader` for read-only use
-- `x-llm-alpha-role: auditor`
-- `x-llm-alpha-role: operator`
+| Key | Role | Can do |
+|---|---|---|
+| `LLM_ALPHA_OPERATOR_KEY` | `operator` | everything |
+| `LLM_ALPHA_AUDITOR_KEY` | `auditor` | read everything, including `/api/evidence` |
+| `LLM_ALPHA_READER_KEY` | `reader` | read everything except `/api/evidence` |
+
+Read-only roles may still call `POST /api/route`, `POST /api/cost/estimate` and `POST /api/knowledge/postgres/health`. The `x-llm-alpha-role` header can only lower a key's role (for example an operator key acting as `reader`), never raise it.
 
 MCP tools must be approved through `POST /api/tools/{id}/approval` before they can run; approval cannot be set when the tool is registered and is tied to the endpoint that was approved. Set `LLM_ALPHA_TOOL_ALLOWED_HOSTS` (comma-separated host names) to restrict which hosts tool endpoints may call.
 
@@ -61,9 +65,20 @@ When a component fails, the platform opens an incident on it automatically: prov
 - `GET /api/incidents` lists open incidents (`?status=all` for history, `?component_type=provider` to filter).
 - `GET /api/incidents/summary` lists the components that need attention.
 - `POST /api/incidents/{id}/resolve` with `{"resolution": "...", "resolved_by": "..."}` closes one by hand.
+- Providers marked `unreachable` or `degraded` are skipped by routing for `LLM_ALPHA_PROVIDER_RETRY_SECONDS` (default `60`), then tried again; a successful request marks the provider `reachable` and closes its incidents. A background task re-checks unhealthy providers every `LLM_ALPHA_HEALTH_INTERVAL_SECONDS` (default `300`, `0` disables).
 - `GET /health` reports `degraded` while any `error` or `critical` incident is open, and `503 unhealthy` if the database cannot be read.
 
-Unhandled errors return `500` with an `incident_id` and never include the exception text. Duplicate ids return `409`.
+Unhandled errors return `500` with an `incident_id` and never include the exception text. Duplicate ids return `409`, references to components that do not exist return `404`, and invalid input returns `422`. Resolving an incident that is already resolved returns `409`. `GET /api/evidence` can be filtered by `component_type`, `component_id`, `action` and `result`.
+
+## Routing
+
+`POST /api/route` picks an enabled model whose capabilities include the `task` (`chat`, `responses`, `embeddings`, `tool_calling`, `streaming`, `vision`). `max_context_window` is the minimum context the request needs. `prefer_local` ranks providers on `localhost`/`127.0.0.1` (or with metadata `local: true`) first. `privacy: "private"` only routes to local providers or providers with metadata `private: true`.
+
+Provider `kind` is one of `azure-foundry`, `openai`, `openai-compatible`, `ollama`, `vllm`, `custom`. Model capabilities are limited to the task list above, and `cost_per_1k` is `{"input": n, "output": n, "currency": "USD"}`.
+
+## Knowledge search
+
+`GET /api/knowledge/search?q=...` is accent-insensitive (`trien khai` finds `Triển khai`, `duong` finds `đường`) and matches word prefixes (`dock` finds `docker`). All words in the query must match.
 
 ## Data
 

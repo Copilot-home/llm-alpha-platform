@@ -158,7 +158,7 @@ def test_operator_key_auth(monkeypatch):
             json={
                 "id": "denied",
                 "name": "Denied",
-                "kind": "test",
+                "kind": "custom",
                 "base_url": None,
             },
         )
@@ -169,7 +169,7 @@ def test_operator_key_auth(monkeypatch):
             json={
                 "id": "allowed",
                 "name": "Allowed",
-                "kind": "test",
+                "kind": "custom",
                 "base_url": None,
             },
         )
@@ -183,7 +183,7 @@ def test_operator_key_auth(monkeypatch):
             json={
                 "id": "reader-denied",
                 "name": "Reader Denied",
-                "kind": "test",
+                "kind": "custom",
             },
         )
         assert reader_denied.status_code == 403
@@ -629,3 +629,314 @@ def test_schema_migrations_are_applied(client):
     from llm_alpha_platform.store import MIGRATIONS
 
     assert platform.store.schema_version == len(MIGRATIONS)
+
+
+# --- Regression tests from the full functional QA pass ------------------------
+
+
+def add_provider(client, provider_id, base_url, **metadata):
+    response = client.post(
+        "/api/providers",
+        json={
+            "id": provider_id,
+            "name": provider_id,
+            "kind": "openai-compatible",
+            "base_url": base_url,
+            "metadata": {"auth_mode": "none", **metadata},
+        },
+    )
+    assert response.status_code == 200, response.text
+
+
+def add_model(client, model_id, provider_id, capabilities, **extra):
+    response = client.post(
+        "/api/models",
+        json={
+            "id": model_id,
+            "name": model_id,
+            "provider_id": provider_id,
+            "capabilities": capabilities,
+            **extra,
+        },
+    )
+    assert response.status_code == 200, response.text
+
+
+def test_route_requires_the_task_capability(client):
+    phi = client.post(
+        "/api/route", json={"task": "tool_calling", "model_id": "azure:phi-4"}
+    )
+    assert phi.status_code == 404
+    picked = client.post("/api/route", json={"task": "tool_calling"}).json()
+    assert picked["model_id"] == "azure:gpt-5-4"
+    assert client.post("/api/route", json={"task": "make-coffee"}).status_code == 422
+
+
+def test_route_privacy_private_only_uses_local_or_private_providers(client):
+    assert client.post("/api/route", json={"privacy": "private"}).status_code == 404
+    add_provider(client, "local", "http://127.0.0.1:11434/v1")
+    add_model(client, "local:chat", "local", ["chat"])
+    routed = client.post("/api/route", json={"privacy": "private"}).json()
+    assert routed["provider_id"] == "local"
+    add_provider(client, "vault", "https://vault.example/v1", private=True)
+    add_model(client, "vault:chat", "vault", ["chat"])
+    allowed = client.post(
+        "/api/route", json={"privacy": "private", "provider_id": "vault"}
+    )
+    assert allowed.status_code == 200
+
+
+def test_unhealthy_provider_is_retried_after_cooldown(client, monkeypatch):
+    add_provider(client, "flaky", "http://127.0.0.1:9/v1")
+    add_model(client, "flaky:chat", "flaky", ["chat"])
+    assert client.post("/api/providers/flaky/health").json()["status"] == "unreachable"
+    monkeypatch.setenv("LLM_ALPHA_PROVIDER_RETRY_SECONDS", "3600")
+    assert (
+        client.post("/api/route", json={"model_id": "flaky:chat"}).status_code == 404
+    )
+    monkeypatch.setenv("LLM_ALPHA_PROVIDER_RETRY_SECONDS", "0")
+    retried = client.post("/api/route", json={"model_id": "flaky:chat"})
+    assert retried.status_code == 200
+    assert retried.json()["reason"] == "retrying provider after cooldown"
+
+
+def test_successful_call_marks_provider_recovered(client, monkeypatch):
+    import importlib
+
+    platform = importlib.import_module("llm_alpha_platform.app")
+    add_provider(client, "flaky", "http://127.0.0.1:9/v1")
+    add_model(client, "flaky:chat", "flaky", ["chat"])
+    client.post("/api/providers/flaky/health")
+    assert client.get("/api/incidents", params={"component_type": "provider"}).json()
+
+    class Reply:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return Reply()
+
+    monkeypatch.setattr(platform.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setenv("LLM_ALPHA_PROVIDER_RETRY_SECONDS", "0")
+    chat = client.post("/api/chat", json={"message": "hi", "model_id": "flaky:chat"})
+    assert chat.status_code == 200
+    provider = [p for p in client.get("/api/providers").json() if p["id"] == "flaky"]
+    assert provider[0]["status"] == "reachable"
+    assert client.get("/api/incidents", params={"component_type": "provider"}).json() == []
+
+
+@pytest.mark.asyncio
+async def test_background_recheck_recovers_providers(client, monkeypatch):
+    import importlib
+
+    platform = importlib.import_module("llm_alpha_platform.app")
+    add_provider(client, "flaky", "http://127.0.0.1:9/v1")
+    client.post("/api/providers/flaky/health")
+
+    class Healthy:
+        status_code = 200
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url):
+            return Healthy()
+
+    monkeypatch.setattr(platform.httpx, "AsyncClient", FakeClient)
+    results = await platform.recheck_unhealthy_providers()
+    assert [r["status"] for r in results] == ["reachable"]
+    assert client.get("/api/incidents").json() == []
+
+
+def test_vietnamese_and_prefix_search(client):
+    client.post(
+        "/api/knowledge/documents",
+        json={
+            "id": "vi",
+            "knowledge_base_id": "kb",
+            "title": "Hướng dẫn triển khai",
+            "content": "Cài đặt đường dẫn bằng Docker",
+        },
+    )
+    for query in ["trien khai", "triển khai", "duong dan", "cai dat", "dock"]:
+        hits = client.get("/api/knowledge/search", params={"q": query}).json()
+        assert [hit["id"] for hit in hits] == ["vi"], query
+        assert hits[0]["title"] == "Hướng dẫn triển khai"
+
+
+def test_fts_migration_reindexes_existing_documents(tmp_path):
+    import sqlite3
+
+    from llm_alpha_platform.store import MIGRATIONS, SCHEMA, Store
+
+    path = tmp_path / "old.db"
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        SCHEMA.replace(', tokenize="unicode61 remove_diacritics 2"', "")
+    )
+    connection.execute(
+        "INSERT INTO knowledge_documents VALUES('d','kb','Triển khai','nội dung','{}','now')"
+    )
+    connection.execute(
+        "INSERT INTO knowledge_fts(title,content,document_id) VALUES('Triển khai','nội dung','d')"
+    )
+    connection.execute("PRAGMA user_version=2")
+    connection.commit()
+    connection.close()
+
+    store = Store(path)
+    assert store.schema_version == len(MIGRATIONS)
+    with store.connect() as conn:
+        hits = conn.execute(
+            "SELECT document_id FROM knowledge_fts WHERE knowledge_fts MATCH '\"trien\"'"
+        ).fetchall()
+    assert [row[0] for row in hits] == ["d"]
+
+
+def test_role_comes_from_key_and_header_can_only_lower_it(monkeypatch):
+    monkeypatch.setenv("LLM_ALPHA_OPERATOR_KEY", "op")
+    monkeypatch.setenv("LLM_ALPHA_AUDITOR_KEY", "aud")
+    monkeypatch.setenv("LLM_ALPHA_READER_KEY", "read")
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    os.environ["LLM_ALPHA_DB"] = path
+    from llm_alpha_platform.app import app
+
+    tenant = {"id": "t", "name": "t"}
+    with TestClient(app) as c:
+        def h(key, role=None):
+            headers = {"x-llm-alpha-key": key}
+            if role:
+                headers["x-llm-alpha-role"] = role
+            return headers
+
+        # A reader or auditor key cannot claim operator through the header.
+        assert c.post("/api/tenants", headers=h("read", "operator"), json=tenant).status_code == 403
+        assert c.post("/api/tenants", headers=h("aud", "operator"), json=tenant).status_code == 403
+        assert c.post("/api/tenants", headers=h("aud"), json=tenant).status_code == 403
+        assert c.get("/api/evidence", headers=h("aud")).status_code == 200
+        assert c.get("/api/evidence", headers=h("read")).status_code == 403
+        assert c.get("/api/models", headers=h("read")).status_code == 200
+        assert c.post("/api/route", headers=h("read"), json={}).status_code == 200
+        # An operator key may lower itself.
+        assert c.post("/api/tenants", headers=h("op", "reader"), json=tenant).status_code == 403
+        assert c.post("/api/tenants", headers=h("op"), json=tenant).status_code == 200
+        assert c.get("/api/models", headers=h("op", "admin")).status_code == 403
+        assert c.get("/api/models", headers=h("nope")).status_code == 401
+
+
+def test_references_must_exist(client):
+    assert client.post(
+        "/api/agents", json={"id": "a", "name": "a", "model_id": "missing"}
+    ).status_code == 404
+    assert client.post(
+        "/api/agents", json={"id": "a", "name": "a", "tools": ["missing"]}
+    ).status_code == 404
+    assert client.post(
+        "/api/sessions", json={"id": "s", "agent_id": "missing"}
+    ).status_code == 404
+    assert client.post(
+        "/api/releases",
+        params={"component_type": "agent", "component_id": "missing", "version": "1"},
+    ).status_code == 404
+    assert client.post(
+        "/api/releases",
+        params={"component_type": "spaceship", "component_id": "x", "version": "1"},
+    ).status_code == 422
+
+
+@pytest.mark.parametrize(
+    "path,body",
+    [
+        ("/api/providers", {"id": "p", "name": "p", "kind": "weird"}),
+        ("/api/providers", {"id": "p", "name": "p", "kind": "custom", "base_url": "nope"}),
+        ("/api/providers", {"id": "a/b", "name": "p", "kind": "custom"}),
+        ("/api/models", {"id": "m", "name": "m", "provider_id": "azure-foundry", "cost_per_1k": {"input": "abc"}}),
+        ("/api/models", {"id": "m", "name": "m", "provider_id": "azure-foundry", "context_window": -5}),
+        ("/api/models", {"id": "m", "name": "m", "provider_id": "azure-foundry", "capabilities": ["telepathy"]}),
+        ("/api/usage", {"id": "u", "component_type": "model", "units": -1}),
+        ("/api/entitlements", {"id": "e", "tenant_id": "t", "sku": "pro", "expires_at": "not-a-date"}),
+        ("/api/chat", {"message": ""}),
+        ("/api/knowledge/documents", {"id": "d", "knowledge_base_id": "k", "title": "t", "content": ""}),
+    ],
+)
+def test_invalid_input_is_rejected(client, path, body):
+    assert client.post(path, json=body).status_code == 422
+
+
+def test_cost_estimate_uses_validated_cost_map(client):
+    add_model(
+        client,
+        "priced",
+        "azure-foundry",
+        ["chat"],
+        cost_per_1k={"input": 0.5, "output": 1.5, "currency": "USD"},
+    )
+    cost = client.post(
+        "/api/cost/estimate",
+        params={"model_id": "priced", "input_tokens": 1000, "output_tokens": 2000},
+    ).json()
+    assert cost["estimated_cost"] == 3.5
+    assert cost["currency"] == "USD"
+
+
+def test_incident_api_status_codes(client):
+    assert client.get("/api/incidents", params={"status": "weird"}).status_code == 422
+    client.post(
+        "/api/tools",
+        json={"id": "down", "name": "d", "kind": "mcp", "endpoint": "http://127.0.0.1:9/mcp"},
+    )
+    client.post("/api/tools/down/approval", json={"approved": True})
+    client.post("/api/tools/down/execute", json={})
+    incident = client.get("/api/incidents").json()[0]
+    url = f"/api/incidents/{incident['id']}/resolve"
+    assert client.post(url, json={"resolution": "fixed"}).status_code == 200
+    assert client.post(url, json={"resolution": "again"}).status_code == 409
+    resolved = client.get("/api/incidents", params={"status": "resolved"}).json()
+    assert resolved[0]["resolution"] == "operator: fixed"
+
+
+def test_evidence_can_be_filtered(client):
+    client.post("/api/tenants", json={"id": "t1", "name": "one"})
+    client.post("/api/tenants", json={"id": "t2", "name": "two"})
+    rows = client.get(
+        "/api/evidence", params={"component_type": "tenant", "component_id": "t2"}
+    ).json()
+    assert [(r["action"], r["component_id"]) for r in rows] == [("tenant.register", "t2")]
+
+
+def test_mcp_sse_reply_is_decoded():
+    import httpx
+
+    from llm_alpha_platform.app import parse_mcp_response
+
+    body = (
+        'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'
+        'event: message\ndata: {"jsonrpc":"2.0","id":"1","result":{"ok":true}}\n\n'
+    )
+    response = httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+    assert parse_mcp_response(response)["result"] == {"ok": True}
+    plain = httpx.Response(200, text="not json")
+    assert parse_mcp_response(plain) == {"body": "not json"}

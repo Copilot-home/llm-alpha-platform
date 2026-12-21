@@ -1,5 +1,5 @@
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS releases (
     manifest TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
-CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(title, content, document_id UNINDEXED);
+CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(title, content, document_id UNINDEXED, tokenize="unicode61 remove_diacritics 2");
 CREATE TABLE IF NOT EXISTS tenants (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -115,9 +115,38 @@ CREATE TABLE IF NOT EXISTS usage_records (
 );
 """
 
+def fold_text(text: str) -> str:
+    """Fold what the FTS tokenizer keeps: Vietnamese đ/Đ (not a diacritic in Unicode).
+
+    The tokenizer (unicode61 remove_diacritics 2) strips accents such as ể or ệ;
+    index and query text both pass through here so "duong" matches "đường".
+    """
+    return text.replace("đ", "d").replace("Đ", "D")
+
+
+def _rebuild_knowledge_fts(connection: sqlite3.Connection) -> None:
+    connection.executescript(
+        """
+        DROP TABLE IF EXISTS knowledge_fts;
+        CREATE VIRTUAL TABLE knowledge_fts USING fts5(
+            title, content, document_id UNINDEXED,
+            tokenize="unicode61 remove_diacritics 2"
+        );
+        """
+    )
+    rows = connection.execute(
+        "SELECT id,title,content FROM knowledge_documents"
+    ).fetchall()
+    connection.executemany(
+        "INSERT INTO knowledge_fts(title,content,document_id) VALUES(?,?,?)",
+        [(fold_text(row[1]), fold_text(row[2]), row[0]) for row in rows],
+    )
+
+
 # Each entry upgrades the database by one version. Never edit a released entry;
 # append a new one instead. PRAGMA user_version records the applied version.
-MIGRATIONS: list[str] = [
+# An entry is SQL, or a function for steps that need Python.
+MIGRATIONS: list[str | Callable[[sqlite3.Connection], None]] = [
     # 1: incident tracking and evidence indexes
     """
     CREATE TABLE IF NOT EXISTS incidents (
@@ -151,6 +180,8 @@ MIGRATIONS: list[str] = [
        AND json_extract(metadata, '$.agent_endpoint') IS NULL
        AND json_extract(metadata, '$.agent') = 'alpha-super-copilot-router';
     """,
+    # 3: accent-insensitive (Vietnamese) knowledge search; reindex existing documents
+    _rebuild_knowledge_fts,
 ]
 
 
@@ -170,7 +201,10 @@ class Store:
     def _migrate(connection: sqlite3.Connection) -> None:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         for index, script in enumerate(MIGRATIONS[version:], start=version + 1):
-            connection.executescript(script)
+            if callable(script):
+                script(connection)
+            else:
+                connection.executescript(script)
             connection.execute(f"PRAGMA user_version={index}")
 
     @property

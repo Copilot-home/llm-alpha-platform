@@ -119,6 +119,13 @@ class IncidentTracker:
             )
             return 0
 
+    def get(self, incident_id: str) -> dict[str, Any] | None:
+        with self.store.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM incidents WHERE id=?", (incident_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
     def resolve(self, incident_id: str, resolution: str) -> dict[str, Any] | None:
         with self.store.connect() as connection:
             connection.execute(

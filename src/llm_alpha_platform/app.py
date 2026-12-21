@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import json
 import logging
@@ -10,7 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -38,7 +39,7 @@ from .models import (
     ToolCreate,
     UsageCreate,
 )
-from .store import Store
+from .store import Store, fold_text
 
 logger = logging.getLogger("llm_alpha")
 
@@ -199,9 +200,9 @@ async def lifespan(_app: FastAPI):
     configure_observability()
     max_evidence = int(os.environ.get("LLM_ALPHA_EVIDENCE_MAX_ROWS", "100000"))
     pruned = store.prune_evidence(max_evidence)
-    if not os.environ.get("LLM_ALPHA_OPERATOR_KEY"):
+    if not role_keys():
         logger.warning(
-            "LLM_ALPHA_OPERATOR_KEY is not set: /api/* is open to anyone who can "
+            "No LLM_ALPHA_*_KEY is set: /api/* is open to anyone who can "
             "reach this port. Only bind to 127.0.0.1 in this mode."
         )
     evidence(
@@ -215,7 +216,19 @@ async def lifespan(_app: FastAPI):
             "evidence_pruned": pruned,
         },
     )
-    yield
+    interval = float(os.environ.get("LLM_ALPHA_HEALTH_INTERVAL_SECONDS", "300"))
+    health_task = (
+        asyncio.create_task(provider_health_loop(interval)) if interval > 0 else None
+    )
+    try:
+        yield
+    finally:
+        if health_task:
+            health_task.cancel()
+            try:
+                await health_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(title="LLM_ALPHA Control Plane", version="0.1.0", lifespan=lifespan)
@@ -277,6 +290,26 @@ async def unhandled_error_handler(request: Request, exc: Exception):
     )
 
 
+# Tables a release (or reference) may point at, keyed by component type.
+COMPONENT_TABLES = {
+    "provider": "providers",
+    "model": "models",
+    "agent": "agents",
+    "tool": "tools",
+    "tenant": "tenants",
+}
+
+
+def require_exists(
+    connection: sqlite3.Connection, component_type: str, component_id: str
+) -> None:
+    table = COMPONENT_TABLES[component_type]
+    if not connection.execute(
+        f"SELECT 1 FROM {table} WHERE id=?", (component_id,)
+    ).fetchone():
+        raise HTTPException(404, f"{component_type.capitalize()} {component_id!r} not found")
+
+
 def config_incident(
     component_type: str, component_id: str, exc: HTTPException
 ) -> None:
@@ -297,6 +330,35 @@ def keys_match(supplied: str | None, expected: str) -> bool:
     return supplied is not None and hmac.compare_digest(
         supplied.encode(), expected.encode()
     )
+
+
+# reader < auditor < operator. Each role has its own key; a request can ask for a
+# lower role with x-llm-alpha-role but never a higher one than its key grants.
+ROLE_RANK = {"reader": 0, "auditor": 1, "operator": 2}
+ROLE_KEY_ENV = {
+    "operator": "LLM_ALPHA_OPERATOR_KEY",
+    "auditor": "LLM_ALPHA_AUDITOR_KEY",
+    "reader": "LLM_ALPHA_READER_KEY",
+}
+READ_ONLY_POST_PATHS = {
+    "/api/route",
+    "/api/cost/estimate",
+    "/api/knowledge/postgres/health",
+}
+
+
+def role_keys() -> dict[str, str]:
+    return {
+        role: os.environ[env]
+        for role, env in ROLE_KEY_ENV.items()
+        if os.environ.get(env)
+    }
+
+
+def role_for_key(supplied: str | None) -> str | None:
+    """Return the highest role whose key matches, comparing every key."""
+    matched = [role for role, key in role_keys().items() if keys_match(supplied, key)]
+    return max(matched, key=ROLE_RANK.__getitem__) if matched else None
 
 
 @app.middleware("http")
@@ -343,9 +405,9 @@ async def operator_api_auth(request: Request, call_next):
                 },
             )
 
-    operator_key = os.environ.get("LLM_ALPHA_OPERATOR_KEY")
-    if operator_key and request.url.path.startswith("/api/"):
-        if not keys_match(request.headers.get("x-llm-alpha-key"), operator_key):
+    if request.url.path.startswith("/api/") and role_keys():
+        key_role = role_for_key(request.headers.get("x-llm-alpha-key"))
+        if key_role is None:
             evidence(
                 "auth.denied",
                 "http",
@@ -360,22 +422,25 @@ async def operator_api_auth(request: Request, call_next):
                 status_code=401,
                 content={"detail": "Operator API key required"},
             )
-        role = request.headers.get("x-llm-alpha-role", "operator")
-        if role not in {"operator", "auditor", "reader"}:
+        requested = request.headers.get("x-llm-alpha-role", key_role)
+        if requested not in ROLE_RANK:
             return JSONResponse(
                 status_code=403,
                 content={"detail": "Unknown LLM_ALPHA role"},
             )
-        read_only_post_paths = {
-            "/api/route",
-            "/api/cost/estimate",
-            "/api/knowledge/postgres/health",
-        }
-        if (
-            role == "reader"
+        # The key decides the highest role; the header may only lower it.
+        role = min(requested, key_role, key=ROLE_RANK.__getitem__)
+        request.state.role = role
+        denied = None
+        if role == "reader" and request.url.path.startswith("/api/evidence"):
+            denied = "Reader role cannot read the audit log"
+        elif (
+            role != "operator"
             and request.method not in {"GET", "HEAD"}
-            and request.url.path not in read_only_post_paths
+            and request.url.path not in READ_ONLY_POST_PATHS
         ):
+            denied = f"{role.capitalize()} role is read-only"
+        if denied:
             evidence(
                 "auth.denied",
                 "http",
@@ -383,10 +448,7 @@ async def operator_api_auth(request: Request, call_next):
                 "denied",
                 {"method": request.method, "role": role},
             )
-            return JSONResponse(
-                status_code=403,
-                content={"detail": "Reader role is read-only"},
-            )
+            return JSONResponse(status_code=403, content={"detail": denied})
     return await call_next(request)
 
 
@@ -432,11 +494,15 @@ def health():
 
 @app.get("/api/incidents")
 def list_incidents(
-    status: str | None = "open", component_type: str | None = None, limit: int = 100
+    status: Literal["open", "resolved", "all"] = "open",
+    component_type: str | None = None,
+    limit: int = 100,
 ):
-    if status in ("", "all"):
-        status = None
-    return incidents.list(status=status, component_type=component_type, limit=limit)
+    return incidents.list(
+        status=None if status == "all" else status,
+        component_type=component_type,
+        limit=max(1, min(limit, 1000)),
+    )
 
 
 @app.get("/api/incidents/summary")
@@ -446,11 +512,14 @@ def incident_summary():
 
 @app.post("/api/incidents/{incident_id}/resolve")
 def resolve_incident(incident_id: str, payload: IncidentResolve):
+    existing = incidents.get(incident_id)
+    if not existing:
+        raise HTTPException(404, "Incident not found")
+    if existing["status"] != "open":
+        raise HTTPException(409, "Incident is already resolved")
     incident = incidents.resolve(
         incident_id, f"{payload.resolved_by}: {payload.resolution}"
     )
-    if not incident:
-        raise HTTPException(404, "Incident not found")
     evidence(
         "incident.resolve",
         incident["component_type"],
@@ -694,14 +763,71 @@ def list_providers():
         ]
 
 
-@app.post("/api/providers/{provider_id}/health")
-async def provider_health(provider_id: str):
+UNHEALTHY_PROVIDER_STATUSES = ("unreachable", "degraded")
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def provider_retry_seconds() -> float:
+    return float(os.environ.get("LLM_ALPHA_PROVIDER_RETRY_SECONDS", "60"))
+
+
+def provider_is_local(base_url: str | None, metadata: dict[str, Any]) -> bool:
+    if "local" in metadata:
+        return bool(metadata["local"])
+    return bool(base_url) and (urlparse(base_url).hostname or "") in LOCAL_HOSTS
+
+
+def provider_available(status: str | None, checked_at: str | None) -> str | None:
+    """'available', 'retry' (unhealthy but past its cooldown) or None (skip).
+
+    An unhealthy provider is skipped only for LLM_ALPHA_PROVIDER_RETRY_SECONDS
+    after it was last marked, so one failure cannot remove it from routing
+    forever; the next real request (or the background health check) decides.
+    """
+    if status not in UNHEALTHY_PROVIDER_STATUSES:
+        return "available"
+    try:
+        marked = datetime.fromisoformat(checked_at or "")
+    except ValueError:
+        return "retry"
+    age = (datetime.now(timezone.utc) - marked).total_seconds()
+    return "retry" if age >= provider_retry_seconds() else None
+
+
+def set_provider_status(provider_id: str, status: str) -> None:
+    with store.connect() as connection:
+        connection.execute(
+            "UPDATE providers SET status=?,updated_at=? WHERE id=?",
+            (status, utcnow(), provider_id),
+        )
+
+
+def provider_recovered(provider_id: str) -> None:
+    """A real request succeeded: clear the unhealthy mark and its incidents."""
+    with store.connect() as connection:
+        connection.execute(
+            "UPDATE providers SET status='reachable',updated_at=? "
+            "WHERE id=? AND status IN ('unreachable','degraded')",
+            (utcnow(), provider_id),
+        )
+    incidents.resolve_component(
+        "provider",
+        provider_id,
+        kinds=("health_check", "connectivity", "configuration", "credential"),
+    )
+
+
+def provider_unreachable(provider_id: str) -> None:
+    set_provider_status(provider_id, "unreachable")
+
+
+async def check_provider(provider_id: str) -> dict[str, Any] | None:
     with store.connect() as connection:
         provider = connection.execute(
             "SELECT * FROM providers WHERE id=?", (provider_id,)
         ).fetchone()
     if not provider:
-        raise HTTPException(404, "Provider not found")
+        return None
     base_url = provider["base_url"]
     status = "unknown"
     latency_ms = None
@@ -721,12 +847,8 @@ async def provider_health(provider_id: str):
             status = "unreachable"
             error = type(exc).__name__
         latency_ms = round((time.perf_counter() - started) * 1000, 2)
-    with store.connect() as connection:
-        connection.execute(
-            "UPDATE providers SET status=?,updated_at=? WHERE id=?",
-            (status, utcnow(), provider_id),
-        )
-    if status in ("unreachable", "degraded"):
+    set_provider_status(provider_id, status)
+    if status in UNHEALTHY_PROVIDER_STATUSES:
         incidents.record(
             "provider",
             provider_id,
@@ -756,6 +878,44 @@ async def provider_health(provider_id: str):
     }
 
 
+async def recheck_unhealthy_providers() -> list[dict[str, Any]]:
+    with store.connect() as connection:
+        ids = [
+            row["id"]
+            for row in connection.execute(
+                "SELECT id FROM providers WHERE enabled=1 AND status IN "
+                "('unreachable','degraded')"
+            )
+        ]
+    results = []
+    for provider_id in ids:
+        try:
+            result = await check_provider(provider_id)
+        except Exception:  # one bad provider must not stop the others
+            logger.exception("background health check failed for %s", provider_id)
+            continue
+        if result:
+            results.append(result)
+    return results
+
+
+async def provider_health_loop(interval: float) -> None:
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await recheck_unhealthy_providers()
+        except Exception:
+            logger.exception("provider health loop iteration failed")
+
+
+@app.post("/api/providers/{provider_id}/health")
+async def provider_health(provider_id: str):
+    result = await check_provider(provider_id)
+    if result is None:
+        raise HTTPException(404, "Provider not found")
+    return result
+
+
 @app.post("/api/models")
 def create_model(payload: ModelCreate):
     now = utcnow()
@@ -772,7 +932,7 @@ def create_model(payload: ModelCreate):
                 payload.provider_id,
                 json.dumps(payload.capabilities),
                 payload.context_window,
-                json.dumps(payload.cost_per_1k) if payload.cost_per_1k else None,
+                json.dumps(payload.cost_per_1k.model_dump()) if payload.cost_per_1k else None,
                 int(payload.enabled),
                 "registered",
                 json.dumps(payload.metadata),
@@ -803,50 +963,59 @@ def list_models():
 def route_model(payload: RouteRequest):
     with store.connect() as connection:
         rows = connection.execute(
-            "SELECT m.*,p.kind,p.status AS provider_status FROM models m JOIN providers p ON p.id=m.provider_id "
+            "SELECT m.*,p.kind,p.base_url,p.status AS provider_status,"
+            "p.updated_at AS provider_checked_at,p.metadata AS provider_metadata "
+            "FROM models m JOIN providers p ON p.id=m.provider_id "
             "WHERE m.enabled=1 AND p.enabled=1",
             (),
         ).fetchall()
-    candidates = [
-        row for row in rows if row["provider_status"] not in ("unreachable", "degraded")
-    ]
-    required_capability = {
-        "chat": "chat",
-        "responses": "responses",
-        "embeddings": "embeddings",
-    }.get(payload.task)
-    if required_capability:
-        candidates = [
-            row
-            for row in candidates
-            if required_capability in json.loads(row["capabilities"] or "[]")
-        ]
-    if payload.model_id:
-        candidates = [row for row in candidates if row["id"] == payload.model_id]
-    if payload.provider_id:
-        candidates = [
-            row for row in candidates if row["provider_id"] == payload.provider_id
-        ]
-    if payload.max_context_window:
-        candidates = [
-            row
-            for row in candidates
-            if not row["context_window"]
-            or row["context_window"] >= payload.max_context_window
-        ]
-    if payload.prefer_local:
-        candidates.sort(key=lambda row: 0 if row["kind"] != "azure-foundry" else 1)
+    required_capability = payload.task  # every route task is also a capability
+    candidates = []
+    for row in rows:
+        if required_capability not in json.loads(row["capabilities"] or "[]"):
+            continue
+        if payload.model_id and row["id"] != payload.model_id:
+            continue
+        if payload.provider_id and row["provider_id"] != payload.provider_id:
+            continue
+        if (
+            payload.max_context_window
+            and row["context_window"]
+            and row["context_window"] < payload.max_context_window
+        ):
+            continue
+        provider_metadata = json.loads(row["provider_metadata"] or "{}")
+        local = provider_is_local(row["base_url"], provider_metadata)
+        if payload.privacy == "private" and not (
+            local or provider_metadata.get("private") is True
+        ):
+            continue
+        available = provider_available(row["provider_status"], row["provider_checked_at"])
+        if available is None:
+            continue
+        candidates.append((row, local, available))
     if not candidates:
         evidence(
             "model.route", "model", payload.model_id, "no_route", payload.model_dump()
         )
         raise HTTPException(404, "No eligible model")
-    selected = candidates[0]
+    # Healthy providers first; a provider retried after its cooldown comes last.
+    candidates.sort(
+        key=lambda item: (
+            item[2] != "available",
+            payload.prefer_local and not item[1],
+        )
+    )
+    selected, _local, availability = candidates[0]
     evidence("model.route", "model", selected["id"], "success", payload.model_dump())
     return {
         "model_id": selected["id"],
         "provider_id": selected["provider_id"],
-        "reason": "eligible and configured",
+        "reason": (
+            "eligible and configured"
+            if availability == "available"
+            else "retrying provider after cooldown"
+        ),
     }
 
 
@@ -859,7 +1028,8 @@ def gateway_target(model_name: str, task: str) -> tuple[dict[str, Any], dict[str
     with store.connect() as connection:
         rows = connection.execute(
             "SELECT m.*,p.kind,p.base_url,p.enabled AS provider_enabled,"
-            "p.status AS provider_status,p.metadata AS provider_metadata "
+            "p.status AS provider_status,p.updated_at AS provider_updated_at,"
+            "p.metadata AS provider_metadata "
             "FROM models m JOIN providers p ON p.id=m.provider_id "
             "WHERE m.enabled=1 AND p.enabled=1"
         ).fetchall()
@@ -886,7 +1056,7 @@ def gateway_target(model_name: str, task: str) -> tuple[dict[str, Any], dict[str
     required_capability = {"responses": "responses", "embeddings": "embeddings"}[task]
     if required_capability not in capabilities:
         raise HTTPException(409, f"Registered model does not support {task}")
-    if row["provider_status"] in ("unreachable", "degraded"):
+    if provider_available(row["provider_status"], row["provider_updated_at"]) is None:
         raise HTTPException(503, "Registered model provider is unavailable")
 
     route_model(RouteRequest(model_id=row["id"], task=task))
@@ -990,6 +1160,7 @@ def gateway_provider_error(
         {"provider_id": model["provider_id"], "error": type(error).__name__},
     )
     if isinstance(error, CONNECTIVITY_ERRORS):
+        provider_unreachable(model["provider_id"])
         incidents.record(
             "provider",
             model["provider_id"],
@@ -1020,9 +1191,7 @@ def gateway_success(action: str, model: dict[str, Any], **details: Any) -> None:
         {"provider_id": model["provider_id"], **details},
     )
     incidents.resolve_component("model", model["id"], kinds=(action,))
-    incidents.resolve_component(
-        "provider", model["provider_id"], kinds=("connectivity", "configuration")
-    )
+    provider_recovered(model["provider_id"])
 
 
 def validate_gateway_provider(provider: dict[str, Any]) -> None:
@@ -1261,6 +1430,7 @@ async def chat(payload: ChatRequest):
             {"provider_id": provider_id, "error": error},
         )
         if isinstance(exc, httpx.TransportError):
+            provider_unreachable(provider_id)
             incidents.record(
                 "provider",
                 provider_id,
@@ -1286,11 +1456,7 @@ async def chat(payload: ChatRequest):
 
     latency_ms = round((time.perf_counter() - started) * 1000, 2)
     incidents.resolve_component("model", model_id, kinds=("chat",))
-    incidents.resolve_component(
-        "provider",
-        provider_id,
-        kinds=("credential", "connectivity", "configuration"),
-    )
+    provider_recovered(provider_id)
     evidence(
         "model.chat",
         "model",
@@ -1315,6 +1481,10 @@ async def chat(payload: ChatRequest):
 def create_agent(payload: AgentCreate):
     now = utcnow()
     with store.connect() as connection:
+        if payload.model_id:
+            require_exists(connection, "model", payload.model_id)
+        for tool_id in payload.tools:
+            require_exists(connection, "tool", tool_id)
         connection.execute(
             "INSERT INTO agents(id,name,version,status,model_id,instructions,tools,metadata,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
             (
@@ -1431,6 +1601,27 @@ def approve_tool(tool_id: str, payload: ToolApproval):
     return {"id": tool_id, "approved": payload.approved}
 
 
+def parse_mcp_response(response: httpx.Response) -> Any:
+    """Decode a JSON-RPC reply sent as JSON or as an SSE stream (streamable HTTP)."""
+    if "text/event-stream" in response.headers.get("content-type", ""):
+        messages = []
+        for line in response.text.splitlines():
+            if line.startswith("data:"):
+                try:
+                    messages.append(json.loads(line[5:].strip()))
+                except json.JSONDecodeError:
+                    continue
+        # The reply to our request is the last JSON-RPC message carrying a result/error.
+        for message in reversed(messages):
+            if isinstance(message, dict) and ("result" in message or "error" in message):
+                return message
+        return {"body": response.text}
+    try:
+        return response.json()
+    except json.JSONDecodeError:
+        return {"body": response.text}
+
+
 @app.post("/api/tools/{tool_id}/execute")
 async def execute_mcp_tool(tool_id: str, payload: MCPExecuteRequest):
     with store.connect() as connection:
@@ -1466,10 +1657,7 @@ async def execute_mcp_tool(tool_id: str, payload: MCPExecuteRequest):
                 headers={"Accept": "application/json, text/event-stream"},
             )
             response.raise_for_status()
-            try:
-                result = response.json()
-            except json.JSONDecodeError:
-                result = {"body": response.text}
+            result = parse_mcp_response(response)
     except (httpx.HTTPError, OSError) as exc:
         evidence(
             "tool.execute", "tool", tool_id, "failure", {"error": type(exc).__name__}
@@ -1513,6 +1701,10 @@ async def execute_mcp_tool(tool_id: str, payload: MCPExecuteRequest):
 def create_session(payload: SessionCreate):
     now = utcnow()
     with store.connect() as connection:
+        if payload.agent_id:
+            require_exists(connection, "agent", payload.agent_id)
+        if payload.model_id:
+            require_exists(connection, "model", payload.model_id)
         connection.execute(
             "INSERT INTO sessions(id,agent_id,model_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?)",
             (
@@ -1590,7 +1782,7 @@ def create_entitlement(payload: EntitlementCreate):
                 "active",
                 json.dumps(payload.metadata),
                 now,
-                payload.expires_at,
+                payload.expires_at.isoformat() if payload.expires_at else None,
             ),
         )
     evidence(
@@ -1668,8 +1860,12 @@ def list_usage():
 
 
 def fts_query(text: str) -> str:
-    """Turn free text into a safe FTS5 query: every word quoted, all required."""
-    return " ".join(f'"{token}"' for token in re.findall(r"\w+", text))
+    """Turn free text into a safe FTS5 query.
+
+    Every word is quoted (so FTS operators in user input are plain text), all
+    words are required, and each matches as a prefix ("dock" finds "docker").
+    """
+    return " ".join(f'"{token}"*' for token in re.findall(r"\w+", fold_text(text)))
 
 
 @app.post("/api/knowledge/documents")
@@ -1689,7 +1885,7 @@ def ingest_document(payload: KnowledgeDocumentCreate):
         )
         connection.execute(
             "INSERT INTO knowledge_fts(title,content,document_id) VALUES(?,?,?)",
-            (payload.title, payload.content, payload.id),
+            (fold_text(payload.title), fold_text(payload.content), payload.id),
         )
     evidence(
         "knowledge.ingest",
@@ -1745,19 +1941,41 @@ def search_knowledge(q: str, knowledge_base_id: str | None = None, limit: int = 
 
 
 @app.get("/api/evidence")
-def list_evidence(limit: int = 100):
+def list_evidence(
+    limit: int = 100,
+    component_type: str | None = None,
+    component_id: str | None = None,
+    action: str | None = None,
+    result: str | None = None,
+):
     limit = max(1, min(limit, 1000))
+    query = "SELECT * FROM evidence WHERE 1=1"
+    params: list[Any] = []
+    for column, value in (
+        ("component_type", component_type),
+        ("component_id", component_id),
+        ("action", action),
+        ("result", result),
+    ):
+        if value is not None:
+            query += f" AND {column}=?"
+            params.append(value)
+    query += " ORDER BY created_at DESC LIMIT ?"
+    params.append(limit)
     with store.connect() as connection:
-        return [
-            row_dict(row)
-            for row in connection.execute(
-                "SELECT * FROM evidence ORDER BY created_at DESC LIMIT ?", (limit,)
-            )
-        ]
+        return [row_dict(row) for row in connection.execute(query, params)]
 
 
 @app.post("/api/releases")
 def create_release(component_type: str, component_id: str, version: str):
+    if component_type not in COMPONENT_TABLES:
+        raise HTTPException(
+            422, f"component_type must be one of {sorted(COMPONENT_TABLES)}"
+        )
+    if not version.strip():
+        raise HTTPException(422, "version must not be empty")
+    with store.connect() as connection:
+        require_exists(connection, component_type, component_id)
     release_id = str(uuid.uuid4())
     manifest = {
         "component_type": component_type,

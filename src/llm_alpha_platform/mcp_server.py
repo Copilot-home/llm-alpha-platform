@@ -4,7 +4,10 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 
 CONTROL_PLANE_URL = os.environ.get("LLM_ALPHA_URL", "http://127.0.0.1:8080")
-CONTROL_PLANE_KEY = os.environ.get("LLM_ALPHA_OPERATOR_KEY")
+# Least privilege: the MCP server only reads, so prefer the reader key.
+CONTROL_PLANE_KEY = os.environ.get("LLM_ALPHA_READER_KEY") or os.environ.get(
+    "LLM_ALPHA_OPERATOR_KEY"
+)
 
 
 def control_headers() -> dict[str, str]:

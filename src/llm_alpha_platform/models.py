@@ -1,32 +1,79 @@
-from typing import Any
+from datetime import datetime
+from typing import Annotated, Any, Literal
+from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+# Ids appear in URL paths, so they may not contain "/" or whitespace.
+ComponentId = Annotated[
+    str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:@-]*$")
+]
+Name = Annotated[str, Field(min_length=1, max_length=200)]
+
+PROVIDER_KINDS = {"azure-foundry", "openai", "openai-compatible", "ollama", "vllm", "custom"}
+MODEL_CAPABILITIES = {"chat", "responses", "streaming", "tool_calling", "embeddings", "vision"}
+ROUTE_TASKS = ("chat", "responses", "embeddings", "tool_calling", "streaming", "vision")
+
+
+def http_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("must be an http(s) URL")
+    return value
+
+
+class CostPer1k(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    input: float = Field(default=0, ge=0)
+    output: float = Field(default=0, ge=0)
+    currency: str = Field(default="configured_currency", min_length=1, max_length=16)
 
 
 class ProviderCreate(BaseModel):
-    id: str
-    name: str
+    id: ComponentId
+    name: Name
     kind: str
     base_url: str | None = None
     enabled: bool = True
     metadata: dict = Field(default_factory=dict)
 
+    @field_validator("kind")
+    @classmethod
+    def known_kind(cls, value: str) -> str:
+        if value not in PROVIDER_KINDS:
+            raise ValueError(f"kind must be one of {sorted(PROVIDER_KINDS)}")
+        return value
+
+    _base_url = field_validator("base_url")(classmethod(lambda cls, v: http_url(v)))
+
 
 class ModelCreate(BaseModel):
-    id: str
-    name: str
-    provider_id: str
+    id: ComponentId
+    name: Name
+    provider_id: ComponentId
     capabilities: list[str] = Field(default_factory=list)
-    context_window: int | None = None
-    cost_per_1k: dict | None = None
+    context_window: int | None = Field(default=None, gt=0)
+    cost_per_1k: CostPer1k | None = None
     enabled: bool = True
     metadata: dict = Field(default_factory=dict)
 
+    @field_validator("capabilities")
+    @classmethod
+    def known_capabilities(cls, value: list[str]) -> list[str]:
+        unknown = set(value) - MODEL_CAPABILITIES
+        if unknown:
+            raise ValueError(
+                f"unknown capabilities {sorted(unknown)}; use {sorted(MODEL_CAPABILITIES)}"
+            )
+        return list(dict.fromkeys(value))
+
 
 class AgentCreate(BaseModel):
-    id: str
-    name: str
-    version: str = "1"
+    id: ComponentId
+    name: Name
+    version: str = Field(default="1", min_length=1, max_length=64)
     model_id: str | None = None
     instructions: str | None = None
     tools: list[str] = Field(default_factory=list)
@@ -34,35 +81,37 @@ class AgentCreate(BaseModel):
 
 
 class ToolCreate(BaseModel):
-    id: str
-    name: str
-    kind: str
+    id: ComponentId
+    name: Name
+    kind: Annotated[str, Field(min_length=1, max_length=64)]
     endpoint: str | None = None
     metadata: dict = Field(default_factory=dict)
 
 
 class SessionCreate(BaseModel):
-    id: str
+    id: ComponentId
     agent_id: str | None = None
     model_id: str | None = None
     state: dict = Field(default_factory=dict)
 
 
 class KnowledgeDocumentCreate(BaseModel):
-    id: str
-    knowledge_base_id: str
-    title: str
-    content: str
+    id: ComponentId
+    knowledge_base_id: ComponentId
+    title: Name
+    content: str = Field(min_length=1)
     metadata: dict = Field(default_factory=dict)
 
 
 class RouteRequest(BaseModel):
-    task: str = "chat"
+    task: Literal[ROUTE_TASKS] = "chat"
     provider_id: str | None = None
     model_id: str | None = None
     prefer_local: bool = False
-    privacy: str = "standard"
-    max_context_window: int | None = None
+    # "private" only routes to local providers or providers marked metadata.private.
+    privacy: Literal["standard", "private"] = "standard"
+    # Minimum context window the request needs (tokens).
+    max_context_window: int | None = Field(default=None, gt=0)
 
 
 class RouteResponse(BaseModel):
@@ -72,9 +121,9 @@ class RouteResponse(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    message: str
+    message: str = Field(min_length=1)
     model_id: str | None = None
-    session_id: str = "llm-alpha-default"
+    session_id: str = Field(default="llm-alpha-default", min_length=1, max_length=128)
 
 
 class GatewayResponsesRequest(BaseModel):
@@ -110,25 +159,25 @@ class MCPExecuteRequest(BaseModel):
 
 
 class TenantCreate(BaseModel):
-    id: str
-    name: str
+    id: ComponentId
+    name: Name
     metadata: dict = Field(default_factory=dict)
 
 
 class EntitlementCreate(BaseModel):
-    id: str
-    tenant_id: str
-    sku: str
+    id: ComponentId
+    tenant_id: ComponentId
+    sku: Annotated[str, Field(min_length=1, max_length=64)]
     metadata: dict = Field(default_factory=dict)
-    expires_at: str | None = None
+    expires_at: datetime | None = None
 
 
 class UsageCreate(BaseModel):
-    id: str
+    id: ComponentId
     tenant_id: str | None = None
-    component_type: str
+    component_type: Annotated[str, Field(min_length=1, max_length=64)]
     component_id: str | None = None
-    units: float = 0
+    units: float = Field(default=0, ge=0)
     metadata: dict = Field(default_factory=dict)
 
 
